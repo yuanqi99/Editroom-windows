@@ -1314,3 +1314,138 @@ fn _assert_theme_is_public() {
     let _ = Color::hex(0);
     let _: Option<TrackKind> = None;
 }
+
+#[cfg(test)]
+mod wiring_tests {
+    //! The window cannot be opened in this environment, so the wiring between pointer, gesture and
+    //! project is exercised here instead: the same calls ui() makes, with hand-made coordinates.
+
+    use super::*;
+    use crate::ui::hit;
+
+    const W: f32 = 1480.0;
+    const H: f32 = 900.0;
+
+    fn app() -> EditroomApp {
+        EditroomApp::with_sample_project()
+    }
+
+    /// A point in the middle of clip, in window coordinates.
+    fn middle_of(app: &EditroomApp, clip: &ProjectClip) -> (f32, f32) {
+        let geometry = app.timeline_geometry(W, H);
+        let row = geometry.row(clip.track_id).expect("the clip's row");
+        let x = geometry.x_of(clip.start + clip.duration / 2.0);
+        let y = row.y + row.height / 2.0;
+        (x, y)
+    }
+
+    /// Presses, drags and releases as the window would, returning what the project looks like after.
+    fn gesture_at(app: &mut EditroomApp, from: (f32, f32), to: (f32, f32)) {
+        let geometry = app.timeline_geometry(W, H);
+        let pps = geometry.pps;
+        app.gesture.set_geometry(&geometry);
+        let hit = hit::hit_test(&app.project, &geometry, from);
+        let step = app.gesture.press(&app.project, &hit, from, pps);
+        app.apply_step(step, pps);
+        let step = app.gesture.drag(to, pps);
+        app.apply_step(step, pps);
+        let step = app.gesture.release();
+        app.apply_step(step, pps);
+    }
+
+    #[test]
+    fn pressing_a_clip_selects_it() {
+        let mut app = app();
+        app.selection.clear();
+        let clip = app
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.kind == ProjectClipKind::Video)
+            .cloned()
+            .expect("a clip");
+        let at = middle_of(&app, &clip);
+        let geometry = app.timeline_geometry(W, H);
+        app.gesture.set_geometry(&geometry);
+        let hit = hit::hit_test(&app.project, &geometry, at);
+        let step = app.gesture.press(&app.project, &hit, at, geometry.pps);
+        app.apply_step(step, geometry.pps);
+        assert_eq!(app.selection, vec![clip.id]);
+    }
+
+    #[test]
+    fn pressing_empty_lane_clears_the_selection() {
+        let mut app = app();
+        app.selection = app.project.clips.iter().map(|clip| clip.id).collect();
+        let geometry = app.timeline_geometry(W, H);
+        app.gesture.set_geometry(&geometry);
+        let row = geometry.rows.first().expect("a row").clone();
+        // Far to the right of everything, on the first row.
+        let at = (geometry.lane_x + 600.0, row.y + row.height / 2.0);
+        let hit = hit::hit_test(&app.project, &geometry, at);
+        let step = app.gesture.press(&app.project, &hit, at, geometry.pps);
+        app.apply_step(step, geometry.pps);
+        assert!(app.selection.is_empty());
+    }
+
+    #[test]
+    fn pressing_the_ruler_moves_the_playhead() {
+        let mut app = app();
+        let geometry = app.timeline_geometry(W, H);
+        let at = (geometry.lane_x + 200.0, geometry.top - 8.0);
+        app.gesture.set_geometry(&geometry);
+        let hit = hit::hit_test(&app.project, &geometry, at);
+        let step = app.gesture.press(&app.project, &hit, at, geometry.pps);
+        app.apply_step(step, geometry.pps);
+        assert!(app.clock.time() > 0.0, "the playhead should have moved");
+    }
+
+    #[test]
+    fn dragging_a_clip_moves_it_on_the_project() {
+        let mut app = app();
+        // The last picture clip has room to its right; the ones before it are boxed in by their
+        // neighbours, which is correct behaviour and would make this test assert nothing.
+        let clip = app
+            .project
+            .clips
+            .iter()
+            .filter(|clip| clip.kind == ProjectClipKind::Video)
+            .max_by(|a, b| a.start.total_cmp(&b.start))
+            .cloned()
+            .expect("a clip that can move");
+        let before = clip.start;
+        let from = middle_of(&app, &clip);
+        let geometry = app.timeline_geometry(W, H);
+        let to = (from.0 + geometry.pps * 3.0, from.1);
+        gesture_at(&mut app, from, to);
+        let after = app.project.clip(clip.id).expect("the clip").start;
+        assert!((after - before).abs() > 1.0, "moved from {before} to {after}");
+    }
+
+    #[test]
+    fn a_magic_show_applies_its_edits_over_its_beats() {
+        let mut app = app();
+        let plan = crate::magic::plan("fade in", &app.project);
+        assert!(!plan.edits.is_empty());
+        let mut show = crate::magic::Show::new(&plan);
+        // One frame per beat, so the show runs to the end as it would in the window.
+        let start = std::time::Instant::now();
+        let mut applied = 0;
+        for step in 0..plan.edits.len() + 1 {
+            let now = start + std::time::Duration::from_millis(400 * step as u64);
+            for index in show.tick(now) {
+                let edit = show.edits[index].clone();
+                crate::magic::apply(&mut app.project, &mut app.history, &[edit]);
+                applied += 1;
+            }
+        }
+        assert_eq!(applied, plan.edits.len());
+        let clip = app
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.kind == ProjectClipKind::Video)
+            .expect("a clip");
+        assert!(clip.fade_in > 0.0, "the fade landed on the clip");
+    }
+}
