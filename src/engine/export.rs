@@ -174,6 +174,8 @@ pub struct Input {
     /// Trimmed to this source range.
     pub source_start: f64,
     pub duration: f64,
+    /// How fast the clip plays; 1 is normal.
+    pub speed: f64,
     /// How loud the clip is, in dB.
     pub gain_db: f64,
     pub fade_in: f64,
@@ -198,9 +200,32 @@ impl Plan {
     }
 }
 
+/// The `atempo` chain for a speed. One `atempo` only accepts 0.5…2, so a bigger change is made of
+/// several in a row: 4× becomes 2× then 2×.
+fn atempo_chain(speed: f64) -> String {
+    let speed = speed.clamp(0.01, 100.0);
+    if (speed - 1.0).abs() < 1e-6 {
+        return String::new();
+    }
+    let mut left = speed;
+    let mut parts: Vec<String> = Vec::new();
+    while left > 2.0 + 1e-9 {
+        parts.push("atempo=2.0".into());
+        left /= 2.0;
+    }
+    while left < 0.5 - 1e-9 {
+        parts.push("atempo=0.5".into());
+        left /= 0.5;
+    }
+    if (left - 1.0).abs() > 1e-6 {
+        parts.push(format!("atempo={left:.6}"));
+    }
+    // A trailing comma, so the caller can splice it in unconditionally.
+    format!("{},", parts.join(","))
+}
+
 /// Where ffmpeg lives: `EDITROOM_FFMPEG_DIR` when it names a folder with one, else the path.
-fn ffmpeg() -> PathBuf {
-    if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR") {
+fn ffmpeg() -> PathBuf {    if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR") {
         let candidate = Path::new(&dir).join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
         if candidate.exists() {
             return candidate;
@@ -260,6 +285,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             path,
             source_start: clip.source_start,
             duration: clip.duration,
+            speed: clip.speed.max(0.01),
             gain_db: clip.gain_db,
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
@@ -279,6 +305,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             path,
             source_start: clip.source_start,
             duration: clip.duration,
+            speed: clip.speed.max(0.01),
             gain_db: clip.gain_db,
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
@@ -299,7 +326,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         args.push("-ss".into());
         args.push(format!("{:.6}", input.source_start.max(0.0)));
         args.push("-t".into());
-        args.push(format!("{:.6}", input.duration.max(0.0)));
+        // The clip plays duration seconds of timeline from duration * speed seconds of source.
+        args.push(format!("{:.6}", (input.duration.max(0.0) * input.speed).max(0.0)));
         args.push("-i".into());
         args.push(input.path.to_string_lossy().into_owned());
     }
@@ -332,10 +360,14 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
                 )
             }
         };
-        let mut chain = format!(
-            "[{index}:v]{geometry},setsar=1,fps={fps:.6},trim=0:{:.6},setpts=PTS-STARTPTS",
-            input.duration
-        );
+        let mut chain = format!("[{index}:v]{geometry},setsar=1,fps={fps:.6}");
+        if (input.speed - 1.0).abs() > 1e-6 {
+            // Faster means fewer output frames for the same source: divide the timestamps.
+            chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
+        } else {
+            chain.push_str(",setpts=PTS-STARTPTS");
+        }
+        chain.push_str(&format!(",trim=0:{:.6}", input.duration));
         if input.fade_in > 0.0 {
             chain.push_str(&format!(",fade=t=in:st=0:d={:.6}", input.fade_in));
         }
@@ -374,9 +406,10 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         if input.video {
             continue;
         }
+        let tempo = atempo_chain(input.speed);
         let chain = format!(
             "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-volume={:.3}dB,atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
+volume={:.3}dB,{tempo}atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
             input.gain_db,
             input.duration
         );
