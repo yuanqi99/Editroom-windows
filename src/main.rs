@@ -101,8 +101,28 @@ fn main() -> Result<(), cpui::Error> {
 
     // `--magic <request>`: read the request into edits and apply them, then say what happened.
     // `--print` reports the plan without touching the project; `--export` writes the result.
+    // With `EDITROOM_LLM_URL` set the model plans it; otherwise the local reader does.
     if let Some(request) = value_of("--magic") {
-        let plan = magic::plan(&request, &editor.project);
+        let local = magic::plan(&request, &editor.project);
+        let plan = match magic::Config::from_env() {
+            Some(config) => match magic::llm::complete(&config, &editor.project, &request) {
+                Ok(reply) => match magic::llm::to_plan(&reply, &editor.project) {
+                    Ok(plan) => {
+                        println!("planned by {} ({} edit(s))", config.model, plan.edits.len());
+                        plan
+                    }
+                    Err(error) => {
+                        eprintln!("the model's reply was not a plan ({error}); using the local reader");
+                        local
+                    }
+                },
+                Err(error) => {
+                    eprintln!("no model ({error}); using the local reader");
+                    local
+                }
+            },
+            None => local,
+        };
         println!("plan: {} edit(s)", plan.edits.len());
         for edit in &plan.edits {
             println!("  · {}", edit.label());

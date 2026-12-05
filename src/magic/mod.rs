@@ -10,7 +10,9 @@
 //! (`docs/spec-engine.md` §7.4), and everything downstream keeps working.
 
 pub mod apply;
+pub mod llm;
 pub mod planner;
 
 pub use apply::{Outcome, apply};
-pub use planner::{Edit, plan};
+pub use llm::{Config, LlmError};
+pub use planner::{Edit, Plan, plan};
