@@ -2,6 +2,7 @@
 
 mod app;
 mod engine;
+mod i18n;
 mod magic;
 mod mcp;
 mod model;
@@ -291,10 +292,6 @@ fn main() -> Result<(), cpui::Error> {
         .min_size(960.0, 600.0)
         // The bar is drawn by `ui::title_bar`, as Editroom draws it on macOS.
         .decorations(false)
-        .theme(theme::cpui_theme(theme::AppTheme::Dark.palette(true)))
-        .themes(
-            theme::cpui_theme(theme::Palette::LIGHT),
-            theme::cpui_theme(theme::Palette::DARK),
-        );
+        .theme(theme::cpui_theme(theme::AppTheme::Dark.palette(true)));
     cpui::run(options, editor)
 }

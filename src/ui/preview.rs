@@ -34,6 +34,8 @@ pub struct Preview<'a> {
     pub looped: bool,
     /// "Fit", "Fill", …
     pub fit: &'a str,
+    /// Live stereo output meter levels (0.0…1.0).
+    pub meters: (f32, f32),
     /// Draw the stand-in picture (a ridge line at dusk) rather than the empty-stage prompt. There
     /// is no decode path yet, so `--shot` uses this to show where the picture lands.
     pub picture: bool,
@@ -65,16 +67,68 @@ pub fn draw(ui: &mut Ui<'_>, preview: Preview<'_>) {
     });
 }
 
+/// Actions triggered by clicking the viewer's transport controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportAction {
+    ToStart,
+    StepBack,
+    PlayPause,
+    StepForward,
+    ToEnd,
+    ToggleLoop,
+    ToggleFit,
+    ToggleFullScreen,
+}
+
 /// Just the transport bar. Used when the picture above it is drawn by `ui::screen` into a
 /// `custom_area`, which is how a decoded frame reaches the window.
-pub fn transport(ui: &mut Ui<'_>, preview: Preview<'_>) {
+pub fn transport(ui: &mut Ui<'_>, preview: Preview<'_>) -> Option<TransportAction> {
     let p = preview.palette;
-    ui.canvas(Sizing::FILL, TRANSPORT_HEIGHT)
+    let response = ui
+        .canvas(Sizing::FILL, TRANSPORT_HEIGHT)
         .paint(move |mut painter| {
             let (w, h) = painter.size();
             painter.rect(Rect::new(0.0, 0.0, w, h), p.bg_c());
             draw_transport(&mut painter, w, h, p, &preview);
         });
+
+    if response.clicked() {
+        let rect = response.rect();
+        if let Some((px, py)) = ui.pointer() {
+            let lx = px - rect.x;
+            let ly = py - rect.y;
+            let cy = rect.h * 0.5;
+            let mid = rect.w * 0.5;
+
+            if (lx - mid).hypot(ly - cy) <= PLAY_RING + 2.0 {
+                return Some(TransportAction::PlayPause);
+            }
+            if (ly - cy).abs() <= 18.0 {
+                if (lx - (mid - END_X)).abs() <= 16.0 {
+                    return Some(TransportAction::ToStart);
+                }
+                if (lx - (mid - STEP_X)).abs() <= 16.0 {
+                    return Some(TransportAction::StepBack);
+                }
+                if (lx - (mid + STEP_X)).abs() <= 16.0 {
+                    return Some(TransportAction::StepForward);
+                }
+                if (lx - (mid + END_X)).abs() <= 16.0 {
+                    return Some(TransportAction::ToEnd);
+                }
+                if (lx - (rect.w - 147.0)).abs() <= 16.0 {
+                    return Some(TransportAction::ToggleLoop);
+                }
+                if (lx - (rect.w - 36.0)).abs() <= 16.0 {
+                    return Some(TransportAction::ToggleFullScreen);
+                }
+                if lx >= rect.w - 110.0 && lx <= rect.w - 56.0 {
+                    return Some(TransportAction::ToggleFit);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The largest 16:9 picture inside `stage`, less `margin` on every side, centred.
@@ -427,10 +481,10 @@ fn draw_transport(painter: &mut Painter<'_>, w: f32, h: f32, p: Palette, preview
     painter.line((chev - 3.0, cy - 0.5), (chev, cy + 3.0), 1.4, p.text_dim_c());
     painter.line((chev + 3.0, cy - 0.5), (chev, cy + 3.0), 1.4, p.text_dim_c());
 
-    // The output meters: two four-point columns, the mock's low-level idle reading.
-    for col in 0..2 {
+    // The output meters: two four-point columns driven by live playback level.
+    for (col, level) in [preview.meters.0, preview.meters.1].into_iter().enumerate() {
         let mx = w - 123.0 + col as f32 * 6.0;
-        let lit = if col == 0 { 8 } else { 7 };
+        let lit = (level.clamp(0.0, 1.0) * 8.0).round() as i32;
         draw_meter(painter, mx, cy - 12.0, 4.0, 24.0, lit, p);
     }
 

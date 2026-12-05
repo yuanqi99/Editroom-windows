@@ -80,8 +80,11 @@ impl Clock {
         self.seek(self.time + f64::from(frames) / self.fps);
     }
 
-    /// Advances the playhead by `elapsed` seconds. Returns whether the time changed, so the caller
-    /// knows whether to ask for another frame.
+    /// Advances the playhead by `elapsed` seconds. Returns whether the quantized frame changed,
+    /// so the caller knows whether to ask for another frame.
+    ///
+    /// Keeps sub-frame progress continuously so small ticks (e.g. 60 Hz display ticks on a
+    /// 24/25/30 fps timeline) accumulate smoothly instead of flooring back to the same frame.
     ///
     /// `range` is where playback may run: the in and out points, or the whole edit.
     pub fn tick(&mut self, elapsed: Seconds, range: (Seconds, Seconds)) -> bool {
@@ -93,19 +96,18 @@ impl Clock {
             self.playing = false;
             return false;
         }
+        let prev_frame = (self.time * self.fps + 1e-9).floor() as i64;
         let next = self.time + elapsed.max(0.0);
         if next < to {
-            // Round to the frame grid so the timecode the viewer shows is a frame the picture has.
-            let snapped = (next * self.fps).floor() / self.fps;
-            let changed = snapped != self.time;
-            self.time = snapped;
-            return changed;
+            self.time = next;
+            let next_frame = (self.time * self.fps + 1e-9).floor() as i64;
+            return next_frame != prev_frame;
         }
         if self.looped {
             // Back to the start of the pass, keeping the overshoot so a loop does not drift.
-            let span = to - from;
-            let overshoot = (next - to) % span.max(1e-6);
-            self.time = (from + overshoot * self.fps).floor() / self.fps;
+            let span = (to - from).max(1e-6);
+            let overshoot = (next - to) % span;
+            self.time = from + overshoot;
             self.start_of_pass = from;
             true
         } else {
@@ -212,5 +214,42 @@ mod tests {
         assert_eq!(timecode(3661.0, 30.0), "01:01:01:00");
         assert_eq!(simple_time(84.5), "1:25");
         assert_eq!(simple_time(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn small_60hz_ticks_advance_all_frame_rates() {
+        for fps in [24.0, 25.0, 30.0, 60.0] {
+            let mut clock = Clock::new(fps);
+            clock.play();
+            let mut frame_changes = 0;
+            for _ in 0..60 {
+                if clock.tick(1.0 / 60.0, (0.0, 10.0)) {
+                    frame_changes += 1;
+                }
+            }
+            assert!(
+                (clock.time() - 1.0).abs() < 1e-6,
+                "{fps} fps drifted to {}",
+                clock.time()
+            );
+            assert!(
+                frame_changes >= (fps as i32 - 1),
+                "{fps} fps only saw {frame_changes} frame changes"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_with_nonzero_in_point_stays_in_range() {
+        let mut clock = Clock::new(30.0);
+        clock.looped = true;
+        clock.seek(2.5);
+        clock.play();
+        clock.tick(0.7, (2.0, 3.0));
+        assert!(
+            clock.time() >= 2.0 && clock.time() < 3.0,
+            "loop landed outside [2, 3): {}",
+            clock.time()
+        );
     }
 }

@@ -528,7 +528,7 @@ pub struct AxisMove {
 }
 
 /// (`Project.swift:397`.)
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClipTransform {
     /// 1 = fit the frame.
     #[serde(default = "one")]
@@ -545,6 +545,19 @@ pub struct ClipTransform {
     pub x_move: Option<AxisMove>,
     #[serde(rename = "yMove", default, skip_serializing_if = "Option::is_none")]
     pub y_move: Option<AxisMove>,
+}
+
+impl Default for ClipTransform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            x: 0.0,
+            y: 0.0,
+            zoom: None,
+            x_move: None,
+            y_move: None,
+        }
+    }
 }
 
 impl ClipTransform {

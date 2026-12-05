@@ -332,6 +332,217 @@ pub fn tracks_of(project: &Project, kind: TrackKind) -> Vec<Uuid> {
     }
 }
 
+/// Adds a 0.5 s Cross Dissolve transition to every unlocked clip in `ids` (`⌘D`).
+pub fn add_dissolve(project: &mut Project, ids: &[Uuid]) -> usize {
+    let mut count = 0;
+    for id in ids {
+        let Some(track_id) = project.clip(*id).map(|c| c.track_id) else {
+            continue;
+        };
+        if project.is_locked(track_id) {
+            continue;
+        }
+        if let Some(clip) = project.clip_mut(*id) {
+            let dur = (clip.duration * 0.5).min(0.5).max(0.1);
+            clip.transition_in = Some(crate::model::clip::Transition {
+                kind: crate::model::clip::TransitionKind::Dissolve,
+                duration: dur,
+            });
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Duplicates the selected clips immediately after the rightmost selected clip (`⌘⇧D`).
+pub fn duplicate(project: &mut Project, ids: &[Uuid]) -> Vec<Uuid> {
+    let originals: Vec<Clip> = project
+        .clips
+        .iter()
+        .filter(|c| ids.contains(&c.id) && !project.is_locked(c.track_id))
+        .cloned()
+        .collect();
+    if originals.is_empty() {
+        return Vec::new();
+    }
+    let min_start = originals
+        .iter()
+        .map(|c| c.start)
+        .fold(f64::INFINITY, f64::min);
+    let max_end = originals
+        .iter()
+        .map(|c| c.end())
+        .fold(0.0_f64, f64::max);
+    let shift = max_end - min_start;
+
+    let mut link_map: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut created = Vec::with_capacity(originals.len());
+    for mut copy in originals {
+        copy.id = Uuid::new();
+        copy.start += shift;
+        if let Some(old_link) = copy.link_id {
+            let new_link = *link_map.entry(old_link).or_insert_with(Uuid::new);
+            copy.link_id = Some(new_link);
+        }
+        let id = copy.id;
+        project.clips.push(copy);
+        resolve_overlaps(project, id);
+        created.push(id);
+    }
+    created
+}
+
+/// Detaches audio from video clips onto the first unlocked audio track (`⌘⇧L`).
+pub fn detach_audio(project: &mut Project, ids: &[Uuid]) -> Vec<Uuid> {
+    let Some(audio_track) = project
+        .audio_tracks
+        .iter()
+        .find(|t| !t.locked)
+        .map(|t| t.id)
+    else {
+        return Vec::new();
+    };
+    let mut created = Vec::new();
+    for &id in ids {
+        let Some(src) = project.clip(id).cloned() else {
+            continue;
+        };
+        if src.kind != crate::model::clip::ClipKind::Video || project.is_locked(src.track_id) {
+            continue;
+        }
+        let has_audio = src
+            .asset_id
+            .and_then(|aid| project.asset(aid))
+            .is_some_and(|a| a.has_audio);
+        if !has_audio {
+            continue;
+        }
+        let link = src.link_id.unwrap_or_else(Uuid::new);
+        if let Some(v) = project.clip_mut(id) {
+            v.gain_db = -60.0;
+            v.link_id = Some(link);
+        }
+        let mut audio = Clip::new(
+            audio_track,
+            crate::model::clip::ClipKind::Audio,
+            src.start,
+            src.duration,
+        );
+        audio.asset_id = src.asset_id;
+        audio.source_start = src.source_start;
+        audio.speed = src.speed;
+        audio.gain_db = src.gain_db;
+        audio.fade_in = src.fade_in;
+        audio.fade_out = src.fade_out;
+        audio.link_id = Some(link);
+        let aid = audio.id;
+        project.clips.push(audio);
+        resolve_overlaps(project, aid);
+        created.push(aid);
+    }
+    created
+}
+
+/// Inserts a freeze-frame clip at `at` lasting `hold` seconds (`⌥F`).
+pub fn freeze_frame(project: &mut Project, id: Uuid, at: f64, hold: f64) -> Option<Uuid> {
+    let src = project.clip(id)?.clone();
+    if src.kind != crate::model::clip::ClipKind::Video || project.is_locked(src.track_id) {
+        return None;
+    }
+    if at < src.start || at > src.end() || hold <= 0.05 {
+        return None;
+    }
+    let source_at = src.source_start + (at - src.start).max(0.0) * src.speed;
+    // Split if in the interior so downstream half shifts right cleanly.
+    let _ = split(project, &[id], at);
+    for clip in &mut project.clips {
+        if clip.track_id == src.track_id && clip.start >= at - 1e-6 {
+            clip.start += hold;
+        }
+    }
+    let mut frozen = Clip::new(src.track_id, crate::model::clip::ClipKind::Video, at, hold);
+    frozen.asset_id = src.asset_id;
+    frozen.source_start = source_at;
+    frozen.freeze = Some(true);
+    frozen.grade = src.grade;
+    frozen.transform = src.transform;
+    let fid = frozen.id;
+    project.clips.push(frozen);
+    Some(fid)
+}
+
+/// Toggles reverse playback on unlocked clips in `ids` (`⌥R`).
+pub fn toggle_reverse(project: &mut Project, ids: &[Uuid]) -> usize {
+    let mut count = 0;
+    for &id in ids {
+        let Some(track_id) = project.clip(id).map(|c| c.track_id) else {
+            continue;
+        };
+        if project.is_locked(track_id) {
+            continue;
+        }
+        if let Some(clip) = project.clip_mut(id) {
+            let now = !clip.reversed.unwrap_or(false);
+            clip.reversed = if now { Some(true) } else { None };
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Ripple-trims the start of clips spanning `at` up to `at` and closes the resulting gap (`Q`).
+pub fn ripple_trim_start(project: &mut Project, ids: &[Uuid], at: f64) -> bool {
+    let min_dur = 0.5 / project.fps.max(1.0);
+    let mut changed = false;
+    for &id in ids {
+        let Some(clip) = project.clip(id).cloned() else {
+            continue;
+        };
+        if project.is_locked(clip.track_id) || at <= clip.start || at >= clip.end() - min_dur {
+            continue;
+        }
+        let delta = at - clip.start;
+        if let Some(c) = project.clip_mut(id) {
+            c.source_start += delta * c.speed;
+            c.duration -= delta;
+            c.start = at;
+        }
+        for other in &mut project.clips {
+            if other.track_id == clip.track_id && other.start >= at - 1e-6 {
+                other.start = (other.start - delta).max(0.0);
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Ripple-trims the end of clips spanning `at` back to `at` and pulls downstream clips left (`W`).
+pub fn ripple_trim_end(project: &mut Project, ids: &[Uuid], at: f64) -> bool {
+    let min_dur = 0.5 / project.fps.max(1.0);
+    let mut changed = false;
+    for &id in ids {
+        let Some(clip) = project.clip(id).cloned() else {
+            continue;
+        };
+        if project.is_locked(clip.track_id) || at <= clip.start + min_dur || at >= clip.end() {
+            continue;
+        }
+        let old_end = clip.end();
+        let delta = old_end - at;
+        if let Some(c) = project.clip_mut(id) {
+            c.duration = at - c.start;
+        }
+        for other in &mut project.clips {
+            if other.track_id == clip.track_id && other.start >= old_end - 1e-6 {
+                other.start = (other.start - delta).max(0.0);
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

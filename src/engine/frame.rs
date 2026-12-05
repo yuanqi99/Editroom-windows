@@ -5,8 +5,11 @@
 //! decoded twice and the result goes straight into a cpui bitmap. `docs/spec-engine.md` §9 has the
 //! filter graphs the exporter uses.
 
-use std::path::Path;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use crate::model::Seconds;
 
@@ -92,9 +95,25 @@ pub fn frame_at(
     max_width: u32,
     max_height: u32,
 ) -> Result<Rgba, MediaError> {
+    frame_at_filtered(path, time, max_width, max_height, None)
+}
+
+/// Decodes the frame at `time` seconds with an optional extra FFmpeg video filter chain (such as
+/// color grading or LUT) applied before scaling, so the preview matches the exporter.
+pub fn frame_at_filtered(
+    path: &Path,
+    time: Seconds,
+    max_width: u32,
+    max_height: u32,
+    extra_vf: Option<&str>,
+) -> Result<Rgba, MediaError> {
     let (width, height) = probe_size(path).unwrap_or((max_width, max_height));
     let (width, height) = fit(width, height, max_width, max_height);
     let scale = format!("scale={width}:{height}:flags=bilinear");
+    let vf = match extra_vf.filter(|s| !s.is_empty()) {
+        Some(extra) => format!("{extra},{scale}"),
+        None => scale,
+    };
     let output = run(&[
         "-v".into(),
         "error".into(),
@@ -105,7 +124,7 @@ pub fn frame_at(
         "-frames:v".into(),
         "1".into(),
         "-vf".into(),
-        scale,
+        vf,
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -124,6 +143,111 @@ pub fn frame_at(
         height,
         pixels: output[..expected].to_vec(),
     })
+}
+
+/// A persistent ffmpeg rawvideo pipe for smooth continuous playback without respawning ffmpeg
+/// on every frame.
+pub struct FrameStream {
+    path: PathBuf,
+    extra_vf: Option<String>,
+    width: u32,
+    height: u32,
+    fps: f64,
+    next_time: Seconds,
+    child: Child,
+    stdout: ChildStdout,
+}
+
+impl FrameStream {
+    /// Opens a streaming decoder starting at `start_time` at `fps` frames per second.
+    pub fn open(
+        path: &Path,
+        start_time: Seconds,
+        fps: f64,
+        max_width: u32,
+        max_height: u32,
+        extra_vf: Option<&str>,
+    ) -> Result<Self, MediaError> {
+        let (width, height) = probe_size(path).unwrap_or((max_width, max_height));
+        let (width, height) = fit(width, height, max_width, max_height);
+        let fps = if fps > 0.0 { fps } else { 30.0 };
+        let scale = format!("fps={fps:.4},scale={width}:{height}:flags=bilinear");
+        let vf = match extra_vf.filter(|s| !s.is_empty()) {
+            Some(extra) => format!("{extra},{scale}"),
+            None => scale,
+        };
+        let mut child = Command::new(ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &format!("{start_time:.6}"),
+                "-i",
+                &path.to_string_lossy(),
+                "-vf",
+                &vf,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| MediaError::Unavailable(error.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MediaError::Unavailable("no stdout pipe".to_owned()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            extra_vf: extra_vf.map(str::to_owned),
+            width,
+            height,
+            fps,
+            next_time: start_time,
+            child,
+            stdout,
+        })
+    }
+
+    /// Whether this stream can serve `time` for `(path, extra_vf)` by reading forward.
+    pub fn matches(&self, path: &Path, extra_vf: Option<&str>, time: Seconds) -> bool {
+        self.path == path
+            && self.extra_vf.as_deref() == extra_vf
+            && time >= self.next_time - (0.5 / self.fps)
+            && time <= self.next_time + 0.5
+    }
+
+    /// Reads forward until reaching `target_time` and returns that frame.
+    pub fn read_at(&mut self, target_time: Seconds) -> Result<Rgba, MediaError> {
+        let frame_bytes = self.width as usize * self.height as usize * 4;
+        let mut buf = vec![0u8; frame_bytes];
+        let step = 1.0 / self.fps;
+        loop {
+            self.stdout
+                .read_exact(&mut buf)
+                .map_err(|error| MediaError::Rejected(error.to_string()))?;
+            let frame_time = self.next_time;
+            self.next_time += step;
+            if frame_time + step * 0.5 >= target_time {
+                return Ok(Rgba {
+                    width: self.width,
+                    height: self.height,
+                    pixels: buf,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for FrameStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Fits `width` × `height` inside a box, keeping the shape.
@@ -151,16 +275,29 @@ pub fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u3
     )
 }
 
-/// The picture's size, read once and kept by the caller when it asks for many frames.
+/// The picture's size, cached per path so repeated frame decodes never respawn ffprobe.
 pub fn probe_size(path: &Path) -> Option<(u32, u32)> {
-    let info = crate::engine::probe::probe(path).ok()?;
-    (info.width > 0 && info.height > 0).then_some((info.width as u32, info.height as u32))
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<(u32, u32)>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(path) {
+            return *hit;
+        }
+    }
+    let size = crate::engine::probe::probe(path)
+        .ok()
+        .and_then(|info| {
+            (info.width > 0 && info.height > 0).then_some((info.width as u32, info.height as u32))
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(path.to_path_buf(), size);
+    }
+    size
 }
 
-/// A small picture for the media panel: the first frame that is not black, by `time` seconds in.
+/// A small picture for the media panel: 0.1 s in (falling back to 0 s for stills/short clips).
 pub fn thumbnail(path: &Path, width: u32, height: u32) -> Result<Rgba, MediaError> {
-    let time = 0.0;
-    frame_at(path, time, width, height)
+    frame_at(path, 0.1, width, height).or_else(|_| frame_at(path, 0.0, width, height))
 }
 
 /// One peak per `buckets` slice of the whole file, each 0…1, for the timeline's waveforms.

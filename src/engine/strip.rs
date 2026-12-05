@@ -15,8 +15,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
-use cpui::Bitmap;
-
 use crate::engine::frame::{self, Rgba};
 use crate::model::{MediaAsset, MediaKind, Seconds, Uuid};
 
@@ -59,9 +57,9 @@ struct Key {
 
 /// Something kept: one picture, or a strip of cells that may have holes in it.
 enum Piece {
-    Thumb(Bitmap),
+    Thumb(Rgba),
     /// `None` where ffmpeg could not produce that cell.
-    Strip(Vec<Option<Bitmap>>),
+    Strip(Vec<Option<Rgba>>),
 }
 
 impl Piece {
@@ -97,7 +95,7 @@ impl StripCache {
     /// `None` when there is nothing to show: an audio file, a size of zero, or a file ffmpeg
     /// cannot read. Failures are not kept, so a file that appears later is picked up on the next
     /// redraw.
-    pub fn thumb(&mut self, asset: &MediaAsset, w: u32, h: u32) -> Option<Bitmap> {
+    pub fn thumb(&mut self, asset: &MediaAsset, w: u32, h: u32) -> Option<Rgba> {
         if w == 0 || h == 0 || asset.kind == MediaKind::Audio {
             return None;
         }
@@ -127,7 +125,7 @@ impl StripCache {
         frames: usize,
         w: u32,
         h: u32,
-    ) -> Vec<Option<Bitmap>> {
+    ) -> Vec<Option<Rgba>> {
         if frames == 0 {
             return Vec::new();
         }
@@ -299,14 +297,8 @@ fn micros(time: Seconds) -> i64 {
 }
 
 /// One small picture of `asset` at `at` seconds, or `None` if ffmpeg could not give one.
-fn decode(asset: &MediaAsset, at: Seconds, w: u32, h: u32) -> Option<Bitmap> {
-    let rgba = frame::frame_at(Path::new(asset.url()), at, w, h).ok()?;
-    to_bitmap(rgba)
-}
-
-/// The decoded pixels as a bitmap, which `cpui` refuses when the byte count is not the size's.
-fn to_bitmap(rgba: Rgba) -> Option<Bitmap> {
-    Bitmap::from_rgba(rgba.width, rgba.height, rgba.pixels)
+fn decode(asset: &MediaAsset, at: Seconds, w: u32, h: u32) -> Option<Rgba> {
+    frame::frame_at(Path::new(asset.url()), at, w, h).ok()
 }
 
 /// The strip's cells, decoding each moment in turn.
@@ -317,7 +309,7 @@ fn decode_strip(
     frames: usize,
     w: u32,
     h: u32,
-) -> Vec<Option<Bitmap>> {
+) -> Vec<Option<Rgba>> {
     if frames == 0 {
         return Vec::new();
     }
@@ -370,8 +362,12 @@ mod tests {
         Uuid::from_bytes(bytes)
     }
 
-    fn one_pixel() -> Bitmap {
-        Bitmap::from_rgba(1, 1, vec![9, 9, 9, 255]).expect("one pixel")
+    fn one_pixel() -> Rgba {
+        Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![9, 9, 9, 255],
+        }
     }
 
     /// The sample the milestone uses, when this machine has it.
@@ -429,7 +425,7 @@ mod tests {
         assert_eq!(cache.pictures(), 1);
         assert_eq!(cache.len(), 1);
         match cache.get(&key) {
-            Some(Piece::Thumb(hit)) => assert_eq!(hit.size(), (1, 1)),
+            Some(Piece::Thumb(hit)) => assert_eq!((hit.width, hit.height), (1, 1)),
             _ => panic!("the picture should be there"),
         }
         // Asking again is not a second picture.
@@ -548,7 +544,7 @@ mod tests {
         let mut cache = StripCache::new();
 
         let poster = cache.thumb(&asset, 72, 40).expect("a poster");
-        assert!(poster.size().0 <= 72 && poster.size().1 <= 40);
+        assert!(poster.width <= 72 && poster.height <= 40);
         // The poster is filed under the key the cache documents, so the next redraw is free.
         assert!(cache.holds(&thumb_key(&asset, 72, 40)));
         let pictures = cache.pictures();

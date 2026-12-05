@@ -136,19 +136,41 @@ pub fn transcribe(path: &Path, model: &str) -> Result<Transcript, TranscribeErro
     transcribe_with(path, model, &python(), BUDGET)
 }
 
-/// Reads the transcript kept beside the media, if there is one and it still reads.
-///
-/// A missing file and a file whose bytes no longer parse are both `None`: a cache that cannot be
-/// read is a cache that is not there, and the caller transcribes again.
+/// Fallback writable cache path in `%LOCALAPPDATA%\Editroom\transcripts` (or temp dir) when the
+/// media file's own folder is read-only or protected on Windows.
+fn fallback_cache_path(media: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    media.to_string_lossy().hash(&mut hasher);
+    let key = format!("{:016x}.transcript.json", hasher.finish());
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Editroom")
+        .join("transcripts");
+    base.join(key)
+}
+
+/// Reads the transcript kept beside the media (or in the user fallback cache).
 pub fn load_cached(media: &Path) -> Option<Transcript> {
-    let bytes = std::fs::read(cache_path(media)).ok()?;
+    let bytes = std::fs::read(cache_path(media))
+        .or_else(|_| std::fs::read(fallback_cache_path(media)))
+        .ok()?;
     parse_transcript(&bytes).ok()
 }
 
-/// Writes the transcript beside the media, over any earlier one.
+/// Writes the transcript beside the media; falls back to the user cache folder if the media folder
+/// refuses writes (e.g. Windows Controlled Folder Access / read-only directories).
 pub fn save_cached(media: &Path, transcript: &Transcript) -> std::io::Result<()> {
     let json = serde_json::to_vec(transcript).map_err(std::io::Error::other)?;
-    std::fs::write(cache_path(media), json)
+    if std::fs::write(cache_path(media), &json).is_ok() {
+        return Ok(());
+    }
+    let fb = fallback_cache_path(media);
+    if let Some(parent) = fb.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(fb, json)
 }
 
 /// Where a cached `faster-whisper` model lives, if this machine has one.

@@ -65,6 +65,8 @@ pub struct TimelineGeometry {
     pub pps: f32,
     /// The top of the lane area, which is the bottom of the ruler.
     pub top: f32,
+    /// Horizontal scroll offset in seconds at the left edge of the lane area.
+    pub scroll_offset: f64,
     pub rows: Vec<TrackRowGeometry>,
 }
 
@@ -102,6 +104,7 @@ impl TimelineGeometry {
             lane_x,
             pps,
             top,
+            scroll_offset: 0.0,
             rows,
         }
     }
@@ -111,17 +114,31 @@ impl TimelineGeometry {
         TimelineGeometry::new(project, HEADER_WIDTH, pps, top)
     }
 
-    /// Seconds to pixels, the lane's left edge at zero.
-    pub fn x_of(&self, t: f64) -> f32 {
-        self.lane_x + t as f32 * self.pps
+    /// Sets the horizontal scroll offset in seconds.
+    pub fn with_scroll(mut self, scroll_offset: f64) -> TimelineGeometry {
+        self.scroll_offset = scroll_offset.max(0.0);
+        self
     }
 
-    /// Pixels to seconds. A degenerate scale reads as the start of the lane rather than as NaN.
+    /// Seconds to pixels, accounting for horizontal scroll offset.
+    pub fn x_of(&self, t: f64) -> f32 {
+        self.lane_x + (t - self.scroll_offset) as f32 * self.pps
+    }
+
+    /// Pixels to seconds, accounting for horizontal scroll offset.
     pub fn t_at(&self, x: f32) -> f64 {
         if self.pps <= 1e-6 {
             return 0.0;
         }
-        ((x - self.lane_x) / self.pps) as f64
+        self.scroll_offset + ((x - self.lane_x) / self.pps) as f64
+    }
+
+    /// Returns the track ID whose row contains `y`, if any.
+    pub fn track_at_y(&self, y: f32) -> Option<Uuid> {
+        self.rows
+            .iter()
+            .find(|row| row.contains(y))
+            .map(|row| row.track)
     }
 
     /// The band a track is drawn in.
@@ -282,6 +299,7 @@ pub struct Gesture {
     lane_x: f32,
     pps: f32,
     fps: f64,
+    scroll_offset: f64,
     press: (f32, f32),
     /// The press time, in seconds.
     anchor: f64,
@@ -305,6 +323,7 @@ impl Gesture {
             lane_x: HEADER_WIDTH,
             pps: 1.0,
             fps: 30.0,
+            scroll_offset: 0.0,
             press: (0.0, 0.0),
             anchor: 0.0,
             origin: Vec::new(),
@@ -335,6 +354,7 @@ impl Gesture {
     pub fn set_geometry(&mut self, geometry: &TimelineGeometry) {
         self.lane_x = geometry.lane_x;
         self.pps = geometry.pps;
+        self.scroll_offset = geometry.scroll_offset;
         self.rows = geometry
             .rows
             .iter()
@@ -346,6 +366,15 @@ impl Gesture {
     pub fn with_geometry(mut self, geometry: &TimelineGeometry) -> Gesture {
         self.set_geometry(geometry);
         self
+    }
+
+    /// While moving clips, returns `(origin_clips, raw_delta)` for live ghost & snap-line rendering.
+    pub fn move_preview(&self) -> Option<(&[(Uuid, f64, f64)], f64)> {
+        if self.kind == GestureKind::MoveClips {
+            Some((&self.origin, self.last_move))
+        } else {
+            None
+        }
     }
 
     /// The clips this gesture is holding, in press order.
@@ -493,12 +522,12 @@ impl Gesture {
         step
     }
 
-    /// Seconds at `x`, from the lane's origin.
+    /// Seconds at `x`, from the lane's origin, accounting for horizontal scroll.
     fn time_of(&self, x: f32) -> f64 {
         if self.pps <= 1e-6 {
             return 0.0;
         }
-        ((x - self.lane_x) / self.pps) as f64
+        self.scroll_offset + ((x - self.lane_x) / self.pps) as f64
     }
 
     /// The nearest frame to `t`.
@@ -535,7 +564,7 @@ impl Gesture {
     }
 
     fn x_of(&self, t: f64) -> f32 {
-        self.lane_x + t as f32 * self.pps
+        self.lane_x + (t - self.scroll_offset) as f32 * self.pps
     }
 }
 
@@ -680,6 +709,81 @@ pub fn apply_move_snapped(
         }
     }
     project.sanitize();
+}
+
+/// Checks whether moving `origin` clips by `delta` snaps any head/tail edge to `points`.
+/// Returns `(snapped_delta, guide_time)` if a snap hit occurs.
+pub fn snap_guide_for(
+    origin: &[(Uuid, f64, f64)],
+    delta: f64,
+    points: &[f64],
+    pps: f32,
+) -> Option<(f64, f64)> {
+    if pps <= 1e-6 || origin.is_empty() {
+        return None;
+    }
+    let threshold = (EDGE_PT / pps) as f64;
+    let mut best: Option<(f64, f64, f64)> = None;
+    for &(_, start, dur) in origin {
+        for edge in [start + delta, start + dur + delta] {
+            for &pt in points {
+                let dist = (edge - pt).abs();
+                if dist <= threshold && best.is_none_or(|(d, _, _)| dist < d) {
+                    best = Some((dist, delta + (pt - edge), pt));
+                }
+            }
+        }
+    }
+    best.map(|(_, snapped, guide)| (snapped, guide))
+}
+
+/// Sticky-edge trim (`TimelineCanvas.swift:sticky`): adjusts the trimmed clip AND any abutting
+/// neighbor clip on the same track so their shared edit point moves together without gaps.
+pub fn apply_trim_sticky(
+    project: &mut Project,
+    id: Uuid,
+    start: f64,
+    duration: f64,
+    points: &[f64],
+    pps: f32,
+) {
+    let Some(before) = project.clip(id).cloned() else {
+        return;
+    };
+    let old_start = before.start;
+    let old_end = before.end();
+    apply_trim_snapped(project, id, start, duration, points, pps);
+    let Some(after) = project.clip(id).cloned() else {
+        return;
+    };
+    let min_dur = 0.5 / project.fps.max(1.0);
+    let head_moved = (after.start - old_start).abs() > 1e-5;
+    let tail_moved = (after.end() - old_end).abs() > 1e-5;
+
+    if head_moved {
+        let new_cut = after.start;
+        if let Some(prev) = project
+            .clips
+            .iter_mut()
+            .find(|c| c.id != id && c.track_id == before.track_id && (c.end() - old_start).abs() < 0.05)
+        {
+            let new_dur = (new_cut - prev.start).max(min_dur);
+            prev.duration = new_dur;
+        }
+    } else if tail_moved {
+        let new_cut = after.end();
+        if let Some(next) = project
+            .clips
+            .iter_mut()
+            .find(|c| c.id != id && c.track_id == before.track_id && (c.start - old_end).abs() < 0.05)
+        {
+            let shift = new_cut - next.start;
+            let new_dur = (next.duration - shift).max(min_dur);
+            next.source_start = (next.source_start + shift * next.speed).max(0.0);
+            next.start = new_cut;
+            next.duration = new_dur;
+        }
+    }
 }
 
 /// Writes a trim: `start` and `duration` for one clip, kept on its own track, inside its

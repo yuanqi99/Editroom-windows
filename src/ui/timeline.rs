@@ -31,8 +31,9 @@
 //! is held inside the clip's own box, and a clip that runs off the lane is cut by the edges of the
 //! area rather than drawn as its visible span.
 
-use cpui::{Color, Font, FontWeight, Frame, Painter, Rect, Sizing, Stroke, Ui};
+use cpui::{Color, Font, FontWeight, Frame, Painter, Rect, Shortcut, Sizing, Stroke, Ui};
 
+use crate::i18n::Lang;
 use crate::theme::{ClipKind, Palette, hairline};
 use crate::ui::icons::{self, LineIcon};
 use crate::ui::mono_font;
@@ -168,12 +169,30 @@ pub struct StripCell {
 /// Everything one frame of the panel draws.
 pub struct Timeline<'a> {
     pub palette: Palette,
+    pub lang: Lang,
     pub tracks: &'a [TrackHeader<'a>],
     pub clips: &'a [Clip<'a>],
     /// Seconds across the lane area.
     pub seconds_visible: f32,
+    /// Horizontal scroll offset, in seconds at the left edge of the lane area.
+    pub scroll_offset: f32,
+    /// Total duration of the edit, in seconds, for sizing the horizontal scrollbar.
+    pub total_duration: f32,
     /// The playhead, in seconds.
     pub playhead: f32,
+    /// Optional In/Out range shown as a highlight bar on the ruler.
+    pub in_point: Option<f32>,
+    pub out_point: Option<f32>,
+    /// Sequence markers `(time_seconds, tint_hex)` shown on the ruler.
+    pub markers: &'a [(f32, u32)],
+    /// Hover skim time, when Skim mode is active and pointer is over the lanes.
+    pub skim_time: Option<f32>,
+    /// Live vertical snap guide line time (drawn in white with top/bottom dots while dragging).
+    pub snap_guide: Option<f32>,
+    /// Highlighted target track name during cross-track drag.
+    pub drop_track: Option<&'a str>,
+    /// Translucent drag ghost rectangles `(track_name, start_s, duration_s)` while moving clips.
+    pub drag_ghosts: &'a [(&'a str, f32, f32)],
     pub snapping: bool,
     pub sticky: bool,
     pub skimming: bool,
@@ -216,7 +235,17 @@ impl Timeline<'_> {
             colour(pal.clip(kind));
         }
         self.seconds_visible.to_bits().hash(&mut hasher);
+        self.scroll_offset.to_bits().hash(&mut hasher);
         self.playhead.to_bits().hash(&mut hasher);
+        self.skim_time.map(f32::to_bits).hash(&mut hasher);
+        self.snap_guide.map(f32::to_bits).hash(&mut hasher);
+        self.drop_track.hash(&mut hasher);
+        self.drag_ghosts.len().hash(&mut hasher);
+        for &(tr, s, d) in self.drag_ghosts {
+            tr.hash(&mut hasher);
+            s.to_bits().hash(&mut hasher);
+            d.to_bits().hash(&mut hasher);
+        }
         for track in self.tracks {
             track.name.hash(&mut hasher);
             (track.kind as u8).hash(&mut hasher);
@@ -335,30 +364,251 @@ impl Band {
     }
 }
 
+/// Actions triggered by clicking the timeline's toolbar or track headers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimelineAction {
+    SelectTool,
+    CutTool,
+    ToggleSnap,
+    ToggleSticky,
+    ToggleSkim,
+    Split,
+    Delete,
+    CloseGaps,
+    ToggleTrackMute(usize),
+    ToggleTrackSolo(usize),
+    ToggleTrackLock(usize),
+    AddVideoTrack,
+    AddAudioTrack,
+    ScrollTo(f32),
+    ClipDissolve,
+    ClipDuplicate,
+    ClipDetachAudio,
+    ClipFreeze,
+    ClipReverse,
+    ClipCopyGrade,
+    ClipPasteGrade,
+    ClipRippleDelete,
+}
+
 /// Lays the panel out: the toolbar, the ruler, the headers beside the lanes, and the scrollbar.
 ///
 /// The lanes themselves are an area drawn by [`paint_lanes`] in `App::paint`, because a clip's
 /// filmstrip is a bitmap and only a [`Frame`] puts pixels down.
-pub fn draw(ui: &mut Ui<'_>, height: f32, timeline: &Timeline<'_>) {
+pub fn draw(
+    ui: &mut Ui<'_>,
+    height: f32,
+    timeline: &Timeline<'_>,
+    extra_revision: u64,
+    can_paste_grade: bool,
+) -> Option<TimelineAction> {
     let t = timeline;
+    let mut action = None;
     ui.column().w_fill().h(height).gap(0).children(|ui| {
         // The toolbar, and the hairline it draws along its own bottom edge.
-        ui.canvas(Sizing::FILL, TOOLBAR_BAND)
+        let tb_resp = ui
+            .canvas(Sizing::FILL, TOOLBAR_BAND)
             .paint(|mut painter| paint_toolbar(&mut painter, t));
+        if tb_resp.clicked() {
+            let rect = tb_resp.rect();
+            if let Some((px, _py)) = ui.pointer() {
+                let lx = px - rect.x;
+                // Dynamic chip boundaries matching both Chinese (narrower) and English labels.
+                let (snap_end, sticky_end, skim_end) = match t.lang {
+                    Lang::Zh => (142.0, 200.0, 258.0),
+                    Lang::En => (146.0, 214.0, 280.0),
+                };
+                let (del_x, split_x) = match t.lang {
+                    Lang::Zh => (rect.w - 72.0, rect.w - 114.0),
+                    Lang::En => (rect.w - 86.0, rect.w - 134.0),
+                };
+                if (15.0..=45.0).contains(&lx) {
+                    action = Some(TimelineAction::SelectTool);
+                } else if (47.0..=77.0).contains(&lx) {
+                    action = Some(TimelineAction::CutTool);
+                } else if (88.0..=snap_end).contains(&lx) {
+                    action = Some(TimelineAction::ToggleSnap);
+                } else if (snap_end + 4.0..=sticky_end).contains(&lx) {
+                    action = Some(TimelineAction::ToggleSticky);
+                } else if (sticky_end + 4.0..=skim_end).contains(&lx) {
+                    action = Some(TimelineAction::ToggleSkim);
+                } else if lx >= rect.w - 30.0 {
+                    action = Some(TimelineAction::CloseGaps);
+                } else if lx >= del_x {
+                    action = Some(TimelineAction::Delete);
+                } else if lx >= split_x {
+                    action = Some(TimelineAction::Split);
+                }
+            }
+        }
         // The ruler, which runs over the header column too.
         ui.canvas(Sizing::FILL, RULER)
             .paint(|mut painter| paint_ruler(&mut painter, t));
         // The headers and the lanes, side by side.
         ui.row().w_fill().h_fill().gap(0).children(|ui| {
-            ui.canvas(HEADER_WIDTH, Sizing::FILL)
+            let hdr_resp = ui
+                .canvas(HEADER_WIDTH, Sizing::FILL)
                 .paint(|mut painter| paint_header(&mut painter, t));
-            ui.custom_area(LANES_TAG, Sizing::FILL, Sizing::FILL)
+            if hdr_resp.clicked() && action.is_none() {
+                let rect = hdr_resp.rect();
+                if let Some((px, py)) = ui.pointer() {
+                    let lx = px - rect.x;
+                    let ly = py - rect.y;
+                    let layout = rows_for(t.tracks, 0.0, t.caption_blocks.is_some());
+                    if ly >= layout.video_zone && ly <= layout.video_zone + ZONE {
+                        action = Some(TimelineAction::AddVideoTrack);
+                    } else if ly >= layout.audio_zone && ly <= layout.audio_zone + ZONE {
+                        action = Some(TimelineAction::AddAudioTrack);
+                    } else {
+                        for (track_idx, row_y) in layout.rows {
+                            if ly >= row_y && ly <= row_y + ROW_HEIGHT {
+                                let is_audio = t.tracks[track_idx].kind == ClipKind::Audio;
+                                let mut bx = 12.0 + 24.0 + 3.0;
+                                if is_audio {
+                                    if lx >= bx && lx <= bx + KEY {
+                                        action = Some(TimelineAction::ToggleTrackMute(track_idx));
+                                    } else {
+                                        bx += KEY + 3.0;
+                                        if lx >= bx && lx <= bx + KEY {
+                                            action =
+                                                Some(TimelineAction::ToggleTrackSolo(track_idx));
+                                        } else {
+                                            bx += KEY + 3.0;
+                                            if lx >= bx && lx <= bx + KEY {
+                                                action = Some(TimelineAction::ToggleTrackLock(
+                                                    track_idx,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                } else if lx >= bx && lx <= bx + KEY {
+                                    action = Some(TimelineAction::ToggleTrackMute(track_idx));
+                                } else {
+                                    bx += KEY + 3.0;
+                                    if lx >= bx && lx <= bx + KEY {
+                                        action = Some(TimelineAction::ToggleTrackLock(track_idx));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let lanes_resp = ui
+                .custom_area(LANES_TAG, Sizing::FILL, Sizing::FILL)
                 .opaque()
-                .revision(t.revision());
+                .revision(t.revision() ^ extra_revision)
+                .response();
+            let has_selection = t.clips.iter().any(|c| c.selected);
+            let l = t.lang;
+            ui.context_menu(&lanes_resp).children(|ui| {
+                if ui
+                    .menu_item(l.t("在播放头切割", "Split at Playhead"))
+                    .shortcut(Shortcut::command('k'))
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::Split);
+                }
+                if ui
+                    .menu_item(l.t("添加叠化转场", "Add Cross Dissolve"))
+                    .shortcut(Shortcut::command('d'))
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipDissolve);
+                }
+                if ui
+                    .menu_item(l.t("复制片段", "Duplicate"))
+                    .shortcut(Shortcut::command('d').shift())
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipDuplicate);
+                }
+                if ui
+                    .menu_item(l.t("音视频分离", "Detach Audio"))
+                    .shortcut(Shortcut::command('l').shift())
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipDetachAudio);
+                }
+                if ui
+                    .menu_item(l.t("插入定格帧", "Freeze Frame"))
+                    .shortcut(Shortcut::new('f').alt())
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipFreeze);
+                }
+                if ui
+                    .menu_item(l.t("切换倒放", "Reverse"))
+                    .shortcut(Shortcut::new('r').alt())
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipReverse);
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item(l.t("复制调色", "Copy Grade"))
+                    .shortcut(Shortcut::command('c').shift())
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipCopyGrade);
+                }
+                if ui
+                    .menu_item(l.t("粘贴调色", "Paste Grade"))
+                    .shortcut(Shortcut::command('v').shift())
+                    .disabled(!has_selection || !can_paste_grade)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipPasteGrade);
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item(l.t("删除片段", "Delete"))
+                    .danger()
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::Delete);
+                }
+                if ui
+                    .menu_item(l.t("波纹删除", "Ripple Delete"))
+                    .danger()
+                    .disabled(!has_selection)
+                    .clicked()
+                {
+                    action = Some(TimelineAction::ClipRippleDelete);
+                }
+            });
         });
-        ui.canvas(Sizing::FILL, SCROLLBAR)
+        let sb_resp = ui
+            .canvas(Sizing::FILL, SCROLLBAR)
             .paint(|mut painter| paint_scrollbar(&mut painter, t));
+        if (sb_resp.pressed() || (sb_resp.hovered() && ui.input().down)) && action.is_none() {
+            let rect = sb_resp.rect();
+            if let Some((px, _py)) = ui.pointer() {
+                let band = Band::of(rect.w, t.seconds_visible);
+                let world = t
+                    .total_duration
+                    .max(t.seconds_visible * 1.25)
+                    .max(t.scroll_offset + t.seconds_visible)
+                    .max(1.0);
+                let max_scroll = (world - t.seconds_visible).max(0.0);
+                let frac = ((px - rect.x - band.lane_x) / band.lane_w).clamp(0.0, 1.0);
+                let half_view = (t.seconds_visible * 0.5) / world;
+                let norm = ((frac - half_view) / (1.0 - t.seconds_visible / world).max(1e-4))
+                    .clamp(0.0, 1.0);
+                action = Some(TimelineAction::ScrollTo(norm * max_scroll));
+            }
+        }
     });
+    action
 }
 
 /// The toolbar's canvas: `draw_toolbar` unchanged, with the canvas's own width.
@@ -375,13 +625,52 @@ fn paint_ruler(p: &mut Painter<'_>, t: &Timeline<'_>) {
     let band = Band::of(w, t.seconds_visible);
 
     p.rect(Rect::new(0.0, 0.0, w, RULER), pal.panel_c());
-    draw_ruler(p, pal, w, band.lane_x, band.lane_right, band.lane_w, band.pps, 0.0);
+    draw_ruler(
+        p,
+        pal,
+        w,
+        band.lane_x,
+        band.lane_right,
+        band.lane_w,
+        band.pps,
+        t.scroll_offset,
+        0.0,
+    );
+
+    // In/Out range highlight bar on the ruler (`TimelineCanvas.swift`).
+    if t.in_point.is_some() || t.out_point.is_some() {
+        let from = t.in_point.unwrap_or(0.0);
+        let to = t.out_point.unwrap_or(t.total_duration.max(from));
+        if to > from {
+            let x0 = (band.lane_x + (from - t.scroll_offset) * band.pps).max(band.lane_x);
+            let x1 = (band.lane_x + (to - t.scroll_offset) * band.pps).min(band.lane_right);
+            if x1 > x0 {
+                p.rect(
+                    Rect::new(x0, 0.0, x1 - x0, 4.0),
+                    pal.accent_c().alpha(0.75),
+                );
+            }
+        }
+    }
+
+    // Sequence markers on the ruler.
+    for &(mt, hex) in t.markers {
+        let mx = band.lane_x + (mt - t.scroll_offset) * band.pps;
+        if mx >= band.lane_x && mx <= band.lane_right {
+            p.rounded(
+                Rect::new(mx - 3.5, RULER - 11.0, 7.0, 7.0),
+                2.0,
+                Color::hex(hex),
+            );
+        }
+    }
+
     p.rect(Rect::new(0.0, RULER - 1.0, w, 1.0), pal.stroke_c());
     // The ruler corner's right edge; the header canvas carries it on down.
     p.rect(Rect::new(band.lane_x - 1.0, 0.0, 1.0, RULER), pal.stroke_c());
 
     // The playhead's flag sits in the ruler (`PlayheadView`); its line runs on into the lanes.
-    let head_x = band.lane_x + t.playhead * band.pps;
+    let head_x = band.lane_x + (t.playhead - t.scroll_offset) * band.pps;
     if head_x >= band.lane_x - 1.0 && head_x <= band.lane_right + 1.0 {
         draw_playhead(p, pal, head_x, 0.0, RULER);
     }
@@ -418,8 +707,8 @@ fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
         draw_header(p, pal, t, track, y);
     }
     for (y, label) in [
-        (layout.video_zone, "+ Video"),
-        (layout.audio_zone, "+ Audio"),
+        (layout.video_zone, t.lang.t("视频", "Video")),
+        (layout.audio_zone, t.lang.t("音频", "Audio")),
     ] {
         p.rect(Rect::new(0.0, y, HEADER_WIDTH, ZONE), pal.bg_c());
         p.rect(Rect::new(0.0, y + ZONE - 1.0, HEADER_WIDTH, 1.0), hairline(pal, false));
@@ -445,7 +734,17 @@ fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
 fn paint_scrollbar(p: &mut Painter<'_>, t: &Timeline<'_>) {
     let w = p.size().0;
     let band = Band::of(w, t.seconds_visible);
-    draw_scrollbar(p, t.palette, w, SCROLLBAR, band.lane_x, band.lane_w, t.seconds_visible);
+    draw_scrollbar(
+        p,
+        t.palette,
+        w,
+        SCROLLBAR,
+        band.lane_x,
+        band.lane_w,
+        t.seconds_visible,
+        t.scroll_offset,
+        t.total_duration,
+    );
 }
 
 // ——— The lanes, drawn into the frame ———
@@ -488,11 +787,14 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
             } else {
                 track.hidden
             };
-        let lane = if off {
+        let mut lane = if off {
             pal.bg_c().mix(pal.lane_c(), 0.4)
         } else {
             pal.lane_c()
         };
+        if t.drop_track == Some(track.name) {
+            lane = lane.mix(pal.accent_c(), 0.14);
+        }
         frame.rect(Rect::new(lane_x, y, lane_w, ROW_HEIGHT), lane);
         frame.rect(Rect::new(lane_x, y + ROW_HEIGHT, lane_w, GAP), hairline(pal, false));
     }
@@ -514,7 +816,10 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
     // The empty timeline's hint, in the middle of the first video row (`TimelineCanvas.swift:1474`).
     if t.clips.is_empty() {
         let hint_font = Font::ui(11.5);
-        let hint = "Drag media here, or double-click it in the library";
+        let hint = t.lang.t(
+            "拖入素材到此处，或在媒体库中双击添加",
+            "Drag media here, or double-click it in the library",
+        );
         let tw = frame.measure(hint_font, hint);
         let y = layout
             .rows
@@ -526,8 +831,55 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
         text(frame, hint_font, (x, y + ROW_HEIGHT * 0.5 - 7.0), hint, pal.hint_c(), area);
     }
 
+    // Translucent drag ghost previews while moving clips (`TimelineCanvas.swift:1444`).
+    for &(ghost_track, g_start, g_dur) in t.drag_ghosts {
+        if let Some(&(_, y)) = layout
+            .rows
+            .iter()
+            .find(|(idx, _)| t.tracks[*idx].name == ghost_track)
+        {
+            let x0 = (lane_x + (g_start - t.scroll_offset) * pps).max(lane_x);
+            let x1 = (lane_x + (g_start + g_dur - t.scroll_offset) * pps).min(lane_right);
+            if x1 > x0 + 1.0 {
+                let r = Rect::new(x0, y + 3.0, x1 - x0, ROW_HEIGHT - 6.0);
+                frame.rounded(r, 6.0, pal.accent_c().alpha(0.28));
+                frame.rect(Rect::new(r.x, r.y, r.w, 1.5), pal.text_c().alpha(0.85));
+                frame.rect(
+                    Rect::new(r.x, r.y + r.h - 1.5, r.w, 1.5),
+                    pal.text_c().alpha(0.85),
+                );
+            }
+        }
+    }
+
+    // White snap guide line with top/bottom ⌀6 dots when snapping hits an edge.
+    if let Some(guide) = t.snap_guide {
+        let gx = lane_x + (guide - t.scroll_offset) * pps;
+        if gx >= lane_x && gx <= lane_right {
+            let white = pal.ink_at(0.92);
+            frame.rect(Rect::new(gx - 0.5, rect.y, 1.0, lanes_bottom - rect.y), white);
+            frame.rounded(Rect::new(gx - 3.0, rect.y + 2.0, 6.0, 6.0), 3.0, white);
+            frame.rounded(
+                Rect::new(gx - 3.0, lanes_bottom - 8.0, 6.0, 6.0),
+                3.0,
+                white,
+            );
+        }
+    }
+
+    // The skim line, when Skimming is enabled and pointer is over the lanes.
+    if let Some(skim) = t.skim_time {
+        let sx = lane_x + (skim - t.scroll_offset) * pps;
+        if sx >= lane_x && sx <= lane_right {
+            frame.rect(
+                Rect::new(sx - 0.5, rect.y, 1.0, lanes_bottom - rect.y),
+                pal.ink_at(0.55),
+            );
+        }
+    }
+
     // The playhead's line, over every lane. Its flag is drawn by the ruler.
-    let head_x = lane_x + t.playhead * pps;
+    let head_x = lane_x + (t.playhead - t.scroll_offset) * pps;
     if head_x >= lane_x - 1.0 && head_x <= lane_right + 1.0 {
         frame.rect(
             Rect::new(head_x - 0.75, rect.y, 1.5, lanes_bottom - rect.y),
@@ -582,7 +934,7 @@ fn draw_captions(
     let font = Font::ui(10.5).weight(FontWeight::MEDIUM);
     let head = t.playhead;
     for block in blocks {
-        let left = lane_x + block.start * pps;
+        let left = lane_x + (block.start - t.scroll_offset) * pps;
         let right = left + ((block.end - block.start) * pps).max(2.0);
         // Cull with the 4 pt slack the clips are culled with.
         if right <= lane_x - 4.0 || left >= lane_right + 4.0 {
@@ -696,9 +1048,9 @@ fn draw_toolbar(p: &mut Painter<'_>, pal: Palette, w: f32, t: &Timeline<'_>) {
     let chip_y = (TOOLBAR - 24.0) * 0.5;
     let mut x = 88.0;
     for (on, name) in [
-        (t.snapping, "Snap"),
-        (t.sticky, "Sticky"),
-        (t.skimming, "Skim"),
+        (t.snapping, t.lang.t("吸附", "Snap")),
+        (t.sticky, t.lang.t("粘滞", "Sticky")),
+        (t.skimming, t.lang.t("掠览", "Skim")),
     ] {
         x = toggle_chip(p, pal, x, chip_y, on, name) + 8.0;
     }
@@ -713,7 +1065,7 @@ fn draw_toolbar(p: &mut Painter<'_>, pal: Palette, w: f32, t: &Timeline<'_>) {
         pal.text_dim_c(),
     );
     rx -= 14.0 + 10.0;
-    for label in ["Delete", "Split"] {
+    for label in [t.lang.t("删除", "Delete"), t.lang.t("切割", "Split")] {
         let tw = p.measure(action_font, label);
         let bx = rx - tw - 9.0;
         if t.clips.iter().all(|c| !c.selected) {
@@ -773,6 +1125,7 @@ fn draw_ruler(
     lane_right: f32,
     lane_w: f32,
     pps: f32,
+    scroll_offset: f32,
     ruler_top: f32,
 ) {
     // A tick a second until one of them would crowd the ruler, then the next rung up.
@@ -813,12 +1166,13 @@ fn draw_ruler(
 
     let font = mono_font(10.0);
     let label_top = ruler_top + 5.0;
-    let end = lane_w / pps;
-    let mut k = 0;
-    while (k as f32) * major <= end + 1e-3 {
+    let start_t = scroll_offset.max(0.0);
+    let end_t = start_t + lane_w / pps;
+    let mut k = (start_t / major).floor().max(0.0) as i32;
+    while (k as f32) * major <= end_t + 1e-3 {
         let t = k as f32 * major;
-        let px = (lane_x + t * pps).round();
-        if px <= lane_right {
+        let px = (lane_x + (t - start_t) * pps).round();
+        if px >= lane_x - 1.0 && px <= lane_right {
             p.rect(
                 Rect::new(px, ruler_top + RULER - 9.0, 1.0, 8.0),
                 pal.ink_at(0.28),
@@ -831,7 +1185,10 @@ fn draw_ruler(
         if subdivisions > 1 {
             for j in 1..subdivisions {
                 let mt = t + major * j as f32 / subdivisions as f32;
-                let mx = (lane_x + mt * pps).round();
+                let mx = (lane_x + (mt - start_t) * pps).round();
+                if mx < lane_x {
+                    continue;
+                }
                 if mx > lane_right {
                     break;
                 }
@@ -1045,7 +1402,7 @@ fn draw_clip(
     area: Rect,
 ) {
     let pal = t.palette;
-    let left = lane_x + clip.start * pps;
+    let left = lane_x + (clip.start - t.scroll_offset) * pps;
     let right = left + (clip.duration * pps).max(1.0);
     // Cull what the lane can't show, with the 4 pt slack the canvas keeps (`:1905`).
     if right <= lane_x - 4.0 || left >= lane_right + 4.0 {
@@ -1530,19 +1887,39 @@ fn draw_scale_bar(
 /// `ZoomScrollBar` (`TimelinePanel.swift:292`): the bar is the whole edit, the thumb the view.
 /// The model's scroll lives outside this drawing, so the thumb is sized from the viewport against
 /// a nominal world a shade under twice as long as the window.
-fn draw_scrollbar(p: &mut Painter<'_>, pal: Palette, w: f32, h: f32, lane_x: f32, lane_w: f32, seconds_visible: f32) {
+fn draw_scrollbar(
+    p: &mut Painter<'_>,
+    pal: Palette,
+    w: f32,
+    h: f32,
+    lane_x: f32,
+    lane_w: f32,
+    seconds_visible: f32,
+    scroll_offset: f32,
+    total_duration: f32,
+) {
     let top = h - SCROLLBAR;
     p.rect(Rect::new(0.0, top, w, SCROLLBAR), pal.bg_c());
     p.rect(Rect::new(0.0, top, w, 1.0), pal.stroke_c());
 
-    let world = (seconds_visible * 1.8).max(seconds_visible + 1.0);
-    let len = (lane_w * seconds_visible / world).max(28.0);
-    let x = lane_x + 3.0;
+    let world = total_duration
+        .max(seconds_visible * 1.25)
+        .max(scroll_offset + seconds_visible)
+        .max(1.0);
+    let len = (lane_w * (seconds_visible / world).clamp(0.05, 1.0)).max(28.0);
+    let max_scroll = (world - seconds_visible).max(0.0);
+    let frac = if max_scroll > 1e-4 {
+        (scroll_offset / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let travel = (lane_w - len - 6.0).max(0.0);
+    let x = lane_x + 3.0 + frac * travel;
     let cy = top + SCROLLBAR * 0.5;
     p.rounded(
         Rect::new(x, cy - 5.0, len, 10.0),
         5.0,
-        pal.ink_at(0.20),
+        pal.ink_at(0.24),
     );
     for grip in [x, x + len] {
         p.rounded(Rect::new(grip - 5.5, cy - 5.5, 11.0, 11.0), 5.5, pal.bg_c());

@@ -1068,8 +1068,18 @@ fn parse_ebur128(text: &str) -> Option<Loudness> {
 /// Runs an export, calling `on_progress` with 0…1 as ffmpeg reports its position.///
 /// ffmpeg's progress goes to stderr as `time=HH:MM:SS.xx`, which is read line by line while the
 /// process runs, so a long export can show how far along it is.
-pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportError> {
-    // Subtitle scripts have to be on disk before ffmpeg reads them.
+pub fn run(plan: &Plan, on_progress: impl FnMut(f64)) -> Result<(), ExportError> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    run_cancellable(plan, &never, on_progress)
+}
+
+/// Runs an export plan while polling `cancel`; if `cancel` turns true, kills ffmpeg immediately.
+pub fn run_cancellable(
+    plan: &Plan,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(f64),
+) -> Result<(), ExportError> {
+    use std::sync::atomic::Ordering;
     for (path, contents) in &plan.aux_files {
         std::fs::write(path, contents)
             .map_err(|error| ExportError::Unavailable(error.to_string()))?;
@@ -1088,7 +1098,12 @@ pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportEr
         use std::io::{BufRead, BufReader};
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
-            // `out_time_ms=1234567` in microseconds, and `progress=end` at the finish.
+            if cancel.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&plan.output);
+                return Err(ExportError::Rejected("cancelled".to_owned()));
+            }
             if let Some(rest) = line.strip_prefix("out_time_ms=") {
                 if let Ok(micros) = rest.trim().parse::<f64>() {
                     let seconds = micros / 1_000_000.0;
@@ -1124,6 +1139,47 @@ pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportEr
     } else {
         why
     }))
+}
+
+/// Switches a planned software H.264/HEVC codec argument to NVIDIA NVENC hardware encoding.
+pub fn enable_nvenc(plan: &mut Plan) {
+    for arg in &mut plan.args {
+        if arg == "libx264" {
+            *arg = "h264_nvenc".to_owned();
+        } else if arg == "libx265" {
+            *arg = "hevc_nvenc".to_owned();
+        }
+    }
+}
+
+/// Exports the timeline's mixed audio track to a 48 kHz 16-bit stereo WAV file.
+pub fn export_wav(project: &Project, output: &Path) -> Result<(), ExportError> {
+    let settings = Settings::for_project(project, output);
+    let mut plan = plan(project, &settings)?;
+    let audio_map = plan
+        .args
+        .windows(2)
+        .find(|w| w[0] == "-map" && (w[1] == "[aout]" || w[1].ends_with(":a") || w[1].ends_with(":a]")))
+        .map(|w| w[1].clone())
+        .ok_or_else(|| ExportError::Rejected("project has no audible audio track".to_owned()))?;
+    if let Some(pos) = plan.args.iter().position(|a| a == "-map") {
+        let mut keep = plan.args[..pos].to_vec();
+        keep.extend([
+            "-map".to_owned(),
+            audio_map,
+            "-vn".to_owned(),
+            "-acodec".to_owned(),
+            "pcm_s16le".to_owned(),
+            "-ar".to_owned(),
+            "48000".to_owned(),
+            "-ac".to_owned(),
+            "2".to_owned(),
+            "-y".to_owned(),
+            output.to_string_lossy().into_owned(),
+        ]);
+        plan.args = keep;
+    }
+    run(&plan, |_| {})
 }
 
 #[cfg(test)]

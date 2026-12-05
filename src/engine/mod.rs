@@ -6,6 +6,7 @@
 //! Everything here shells out to FFmpeg, which is what the editor ships on Windows instead of
 //! AVFoundation. `docs/spec-engine.md` §9 maps each macOS capability to its FFmpeg equivalent.
 
+pub mod audio;
 pub mod captions;
 pub mod clock;
 pub mod effects;
@@ -13,6 +14,7 @@ pub mod export;
 pub mod fcpxml;
 pub mod frame;
 pub mod grade;
+pub mod media_worker;
 pub mod peaks;
 pub mod probe;
 pub mod ramp;
