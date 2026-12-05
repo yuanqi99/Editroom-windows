@@ -6,13 +6,29 @@
 //! Swift ones, so a clip insets 2 pt vertically, rounds to 7 pt, and the ruler picks a tick every
 //! time one would take 86 pt.
 //!
-//! The canvas has no clipping and no paths, only rectangles, lines, circles and text, so anything
-//! the Swift code clips is drawn as its visible span instead: a clip that runs off the lane starts
-//! at the lane's left edge with square corners, and a filmstrip only lays down the frames that are
-//! on screen. Rounded outlines are drawn as four edges plus sampled corner arcs, and the corners
-//! the artwork paints over are masked back to the lane colour.
+//! The panel is four stacked pieces, because the lanes need pixels and only a [`Frame`] can draw
+//! them:
+//!
+//! ```text
+//! column (the panel's height)
+//!   ├─ toolbar   canvas      TOOLBAR            (draw_toolbar)
+//!   ├─ ruler     canvas      RULER              (draw_ruler)
+//!   ├─ row       h_fill
+//!   │    ├─ headers  canvas  HEADER_WIDTH       (draw_header)
+//!   │    └─ lanes    custom_area(LANES_TAG)     (paint_lanes, into the Frame)
+//!   └─ scrollbar canvas      SCROLLBAR          (draw_scrollbar)
+//! ```
+//!
+//! Everything except the lanes stays a `Painter`: the toolbar, the ruler, the track headers and the
+//! scrollbar draw no pictures. The lanes are where the clips live, and a clip wants its filmstrip
+//! to be the media's own frames — a `Painter` cannot draw a bitmap, so the lanes are an area
+//! [`crate::app`]'s `paint` fills through [`paint_lanes`].
+//!
+//! The lane canvas has no clipping either — `Frame::within` is the clip — so anything a clip draws
+//! is held inside the clip's own box, and a clip that runs off the lane is cut by the edges of the
+//! area rather than drawn as its visible span.
 
-use cpui::{Color, Font, FontWeight, Painter, Rect, Sizing, Ui};
+use cpui::{Color, Font, FontWeight, Frame, Painter, Rect, Sizing, Stroke, Ui};
 
 use crate::theme::{ClipKind, Palette, hairline};
 use crate::ui::icons::{self, LineIcon};
@@ -49,6 +65,14 @@ const TICK_MIN_PX: f32 = 86.0;
 /// The project's frame rate, for the ruler's tick table (`TimelineCanvas.swift:1746`).
 const FPS: f32 = 30.0;
 
+/// The tag the lane area is drawn under: the timeline registers it, [`crate::app`]'s `paint` fills
+/// it. Distinct from the viewer's tag in [`crate::ui::screen`].
+pub const LANES_TAG: u32 = 2;
+
+/// The band the toolbar's canvas covers: the bar itself and the hairline under it, which
+/// `draw_toolbar` paints at `TOOLBAR` and which a canvas of exactly `TOOLBAR` would clip away.
+const TOOLBAR_BAND: f32 = TOOLBAR + 1.0;
+
 /// One track's header. The panel keeps the model; this is what the column draws.
 pub struct TrackHeader<'a> {
     pub name: &'a str,
@@ -82,6 +106,9 @@ pub struct Clip<'a> {
     pub offline: bool,
     /// The clip's own level trim, in dB, drawn as a line across the waveform.
     pub gain_db: f32,
+    /// A key the caller uses to find the clip's media, handed back with the clip to [`Timeline::strip`]
+    /// and [`Timeline::peaks`] so they can look up what to decode. Opaque here.
+    pub media: Option<usize>,
 }
 
 impl<'a> Default for Clip<'a> {
@@ -98,8 +125,22 @@ impl<'a> Default for Clip<'a> {
             fade_out: 0.0,
             offline: false,
             gain_db: 0.0,
+            media: None,
         }
     }
+}
+
+/// One frame of a clip's strip: `width` × `height` non-premultiplied RGBA pixels, the layout
+/// [`Frame::pixels_scaled`] takes.
+///
+/// It is not a [`cpui::Bitmap`] because cpui keeps a bitmap's pixels to itself (`Bitmap::rgba` is
+/// `pub(crate)`), so an area painted through [`Frame`] cannot draw one. These are the bytes
+/// `Bitmap::from_rgba` is handed, so a caller holding bitmaps converts one for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripCell {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// Everything one frame of the panel draws.
@@ -115,6 +156,65 @@ pub struct Timeline<'a> {
     pub sticky: bool,
     pub skimming: bool,
     pub tool_cut: bool,
+    /// The media's own frames for a clip: `strip(clip, cells, width, height)` answers `cells`
+    /// pictures of `width` × `height` pixels across the clip, `None` where ffmpeg had none.
+    ///
+    /// A closure rather than a cache so the drawing side knows nothing of `engine`: the app hands
+    /// the timeline engine's strip cache and this module only calls it.
+    pub strip: Option<&'a dyn Fn(&Clip<'_>, usize, u32, u32) -> Vec<Option<StripCell>>>,
+    /// The clip's loudness: `peaks(clip, buckets)` answers `buckets` values, 0…1, across it.
+    pub peaks: Option<&'a dyn Fn(&Clip<'_>, usize) -> Vec<f32>>,
+}
+
+impl Timeline<'_> {
+    /// A number for everything [`paint_lanes`] reads.
+    ///
+    /// The lane area is a `custom_area` with a revision, so it is only redrawn when this changes:
+    /// it has to cover every input, or the lanes would keep last frame's pixels.
+    pub fn revision(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut colour = |c: Color| {
+            for channel in [c.r, c.g, c.b, c.a] {
+                channel.to_bits().hash(&mut hasher);
+            }
+        };
+        let pal = self.palette;
+        colour(pal.bg_c());
+        colour(pal.lane_c());
+        colour(pal.panel_c());
+        colour(pal.accent_c());
+        colour(pal.text_c());
+        colour(pal.offline_c());
+        for kind in [ClipKind::Video, ClipKind::Audio, ClipKind::Text, ClipKind::Solid, ClipKind::Image] {
+            colour(pal.clip(kind));
+        }
+        self.seconds_visible.to_bits().hash(&mut hasher);
+        self.playhead.to_bits().hash(&mut hasher);
+        for track in self.tracks {
+            track.name.hash(&mut hasher);
+            (track.kind as u8).hash(&mut hasher);
+            for flag in [track.muted, track.solo, track.locked, track.hidden] {
+                flag.hash(&mut hasher);
+            }
+            track.level.to_bits().hash(&mut hasher);
+            track.volume_db.to_bits().hash(&mut hasher);
+        }
+        for clip in self.clips {
+            clip.track.hash(&mut hasher);
+            clip.name.hash(&mut hasher);
+            (clip.kind as u8).hash(&mut hasher);
+            for value in [clip.start, clip.duration, clip.speed, clip.fade_in, clip.fade_out] {
+                value.to_bits().hash(&mut hasher);
+            }
+            clip.gain_db.to_bits().hash(&mut hasher);
+            for flag in [clip.selected, clip.offline] {
+                flag.hash(&mut hasher);
+            }
+            clip.media.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 /// Where the rows sit (`TimelineLayout.rows`, `UI/TimelineLayout.swift:33`-`54`).
@@ -160,54 +260,92 @@ fn rows_for(tracks: &[TrackHeader<'_>], top: f32) -> Rows {
     }
 }
 
-pub fn draw(ui: &mut Ui<'_>, height: f32, timeline: Timeline<'_>) {
-    ui.canvas(Sizing::FILL, height).paint(move |mut painter| paint(&mut painter, &timeline));
+/// The horizontal spread of the lanes, in panel coordinates: where they start, where the scale
+/// bar takes over, and how many pixels a second is.
+struct Band {
+    lane_x: f32,
+    lane_right: f32,
+    lane_w: f32,
+    pps: f32,
 }
 
-fn paint(p: &mut Painter<'_>, t: &Timeline<'_>) {
+impl Band {
+    fn of(panel_w: f32, seconds_visible: f32) -> Band {
+        let lane_x = HEADER_WIDTH;
+        let lane_right = (panel_w - ROW_SCALE).max(lane_x + 1.0);
+        let lane_w = (lane_right - lane_x).max(1.0);
+        Band {
+            lane_x,
+            lane_right,
+            lane_w,
+            pps: lane_w / seconds_visible.max(0.001),
+        }
+    }
+}
+
+/// Lays the panel out: the toolbar, the ruler, the headers beside the lanes, and the scrollbar.
+///
+/// The lanes themselves are an area drawn by [`paint_lanes`] in `App::paint`, because a clip's
+/// filmstrip is a bitmap and only a [`Frame`] puts pixels down.
+pub fn draw(ui: &mut Ui<'_>, height: f32, timeline: &Timeline<'_>) {
+    let t = timeline;
+    ui.column().w_fill().h(height).gap(0).children(|ui| {
+        // The toolbar, and the hairline it draws along its own bottom edge.
+        ui.canvas(Sizing::FILL, TOOLBAR_BAND)
+            .paint(|mut painter| paint_toolbar(&mut painter, t));
+        // The ruler, which runs over the header column too.
+        ui.canvas(Sizing::FILL, RULER)
+            .paint(|mut painter| paint_ruler(&mut painter, t));
+        // The headers and the lanes, side by side.
+        ui.row().w_fill().h_fill().gap(0).children(|ui| {
+            ui.canvas(HEADER_WIDTH, Sizing::FILL)
+                .paint(|mut painter| paint_header(&mut painter, t));
+            ui.custom_area(LANES_TAG, Sizing::FILL, Sizing::FILL)
+                .opaque()
+                .revision(t.revision());
+        });
+        ui.canvas(Sizing::FILL, SCROLLBAR)
+            .paint(|mut painter| paint_scrollbar(&mut painter, t));
+    });
+}
+
+/// The toolbar's canvas: `draw_toolbar` unchanged, with the canvas's own width.
+fn paint_toolbar(p: &mut Painter<'_>, t: &Timeline<'_>) {
+    let w = p.size().0;
+    draw_toolbar(p, t.palette, w, t);
+}
+
+/// The ruler's canvas. Its top is the panel's `TOOLBAR + 1`, so everything `draw_ruler` measures
+/// from its own top is measured from `0.0` here.
+fn paint_ruler(p: &mut Painter<'_>, t: &Timeline<'_>) {
+    let pal = t.palette;
+    let w = p.size().0;
+    let band = Band::of(w, t.seconds_visible);
+
+    p.rect(Rect::new(0.0, 0.0, w, RULER), pal.panel_c());
+    draw_ruler(p, pal, w, band.lane_x, band.lane_right, band.lane_w, band.pps, 0.0);
+    p.rect(Rect::new(0.0, RULER - 1.0, w, 1.0), pal.stroke_c());
+    // The ruler corner's right edge; the header canvas carries it on down.
+    p.rect(Rect::new(band.lane_x - 1.0, 0.0, 1.0, RULER), pal.stroke_c());
+
+    // The playhead's flag sits in the ruler (`PlayheadView`); its line runs on into the lanes.
+    let head_x = band.lane_x + t.playhead * band.pps;
+    if head_x >= band.lane_x - 1.0 && head_x <= band.lane_right + 1.0 {
+        draw_playhead(p, pal, head_x, 0.0, RULER);
+    }
+}
+
+/// The header column's canvas: one cell per track, the two "add a track" bands, and the border
+/// between the column and the lanes.
+fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
     let pal = t.palette;
     let (w, h) = p.size();
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-
-    let ruler_top = TOOLBAR + 1.0;
-    let lanes_top = ruler_top + RULER;
-    let lane_x = HEADER_WIDTH;
-    let lane_right = (w - ROW_SCALE).max(lane_x + 1.0);
-    let lane_w = (lane_right - lane_x).max(1.0);
-    let pps = lane_w / t.seconds_visible.max(0.001);
-    let lanes_bottom = (h - SCROLLBAR).max(lanes_top);
-    let layout = rows_for(t.tracks, lanes_top);
-
+    let layout = rows_for(t.tracks, 0.0);
     p.rect(Rect::new(0.0, 0.0, w, h), pal.bg_c());
 
-    // The lanes: one band per track, a slit of background under each. A locked, hidden or muted
-    // row sits back towards the background, as it does in the canvas (`:1463`).
-    for &(index, y) in &layout.rows {
-        let track = &t.tracks[index];
-        let off = track.locked
-            || if track.kind == ClipKind::Audio {
-                track.muted
-            } else {
-                track.hidden
-            };
-        let lane = if off {
-            pal.bg_c().mix(pal.lane_c(), 0.4)
-        } else {
-            pal.lane_c()
-        };
-        p.rect(Rect::new(lane_x, y, lane_w, ROW_HEIGHT), lane);
-        p.rect(Rect::new(lane_x, y + ROW_HEIGHT, lane_w, GAP), hairline(pal, false));
-    }
-    // The band between the picture and the sound.
-    p.rect(Rect::new(lane_x, layout.divider, lane_w, DIVIDER), pal.bg_c());
-    p.rect(
-        Rect::new(lane_x, layout.divider + DIVIDER - 1.0, lane_w, 1.0),
-        hairline(pal, false),
-    );
-
-    // The header column: the name, the badges, then the gain pill and the meter.
     for &(index, y) in &layout.rows {
         let track = &t.tracks[index];
         p.rect(Rect::new(0.0, y, HEADER_WIDTH, ROW_HEIGHT), pal.panel_c());
@@ -234,21 +372,72 @@ fn paint(p: &mut Painter<'_>, t: &Timeline<'_>) {
         );
     }
 
-    // The ruler runs across the whole panel; its corner is the header's top cell.
-    p.rect(Rect::new(0.0, ruler_top, w, RULER), pal.panel_c());
-    draw_ruler(p, pal, w, lane_x, lane_right, lane_w, pps, ruler_top);
-    p.rect(
-        Rect::new(0.0, ruler_top + RULER - 1.0, w, 1.0),
-        pal.stroke_c(),
+    // The column's own right edge, which runs from under the ruler to the scrollbar.
+    p.rect(Rect::new(HEADER_WIDTH - 1.0, 0.0, 1.0, h), pal.stroke_c());
+}
+
+/// The scrollbar's canvas: `draw_scrollbar` at its own height, so its top is `0`.
+fn paint_scrollbar(p: &mut Painter<'_>, t: &Timeline<'_>) {
+    let w = p.size().0;
+    let band = Band::of(w, t.seconds_visible);
+    draw_scrollbar(p, t.palette, w, SCROLLBAR, band.lane_x, band.lane_w, t.seconds_visible);
+}
+
+// ——— The lanes, drawn into the frame ———
+
+/// Paints the lane area: the row bands, the band between picture and sound, the clips and their
+/// filmstrips and waveforms, the playhead's line and the scale bar down the right.
+///
+/// `rect` is the area's rectangle in the window; everything here is clipped to it, and each clip's
+/// own artwork is clipped to the clip, which is what lets a filmstrip, a waveform or a fade run
+/// past the edge of a clip that has been scrolled half out of view.
+pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
+    let t = timeline;
+    let pal = t.palette;
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let area = rect;
+    let lane_x = rect.x;
+    let lane_right = (rect.right() - ROW_SCALE).max(lane_x + 1.0);
+    let lane_w = (lane_right - lane_x).max(1.0);
+    let pps = lane_w / t.seconds_visible.max(0.001);
+    let lanes_bottom = rect.bottom();
+    let layout = rows_for(t.tracks, rect.y);
+
+    // The background, and the scale column at the right it also fills.
+    frame.rect(area, pal.bg_c());
+
+    // The lanes: one band per track, a slit of background under each. A locked, hidden or muted
+    // row sits back towards the background, as it does in the canvas (`:1463`).
+    for &(index, y) in &layout.rows {
+        let track = &t.tracks[index];
+        let off = track.locked
+            || if track.kind == ClipKind::Audio {
+                track.muted
+            } else {
+                track.hidden
+            };
+        let lane = if off {
+            pal.bg_c().mix(pal.lane_c(), 0.4)
+        } else {
+            pal.lane_c()
+        };
+        frame.rect(Rect::new(lane_x, y, lane_w, ROW_HEIGHT), lane);
+        frame.rect(Rect::new(lane_x, y + ROW_HEIGHT, lane_w, GAP), hairline(pal, false));
+    }
+    // The band between the picture and the sound.
+    frame.rect(Rect::new(lane_x, layout.divider, lane_w, DIVIDER), pal.bg_c());
+    frame.rect(
+        Rect::new(lane_x, layout.divider + DIVIDER - 1.0, lane_w, 1.0),
+        hairline(pal, false),
     );
-    // The ruler corner's right edge, and the column's own.
-    p.rect(Rect::new(lane_x - 1.0, ruler_top, 1.0, lanes_bottom - ruler_top), pal.stroke_c());
 
     // The clips.
     for &(index, y) in &layout.rows {
         let track = &t.tracks[index];
         for clip in t.clips.iter().filter(|c| c.track == track.name) {
-            draw_clip(p, pal, clip, y, lane_x, lane_right, pps);
+            draw_clip(frame, t, clip, y, lane_x, lane_right, pps, area);
         }
     }
 
@@ -256,30 +445,27 @@ fn paint(p: &mut Painter<'_>, t: &Timeline<'_>) {
     if t.clips.is_empty() {
         let hint_font = Font::ui(11.5);
         let hint = "Drag media here, or double-click it in the library";
-        let tw = p.measure(hint_font, hint);
+        let tw = frame.measure(hint_font, hint);
         let y = layout
             .rows
             .iter()
             .find(|(i, _)| t.tracks[*i].kind != ClipKind::Audio)
             .map(|(_, y)| *y)
-            .unwrap_or(lanes_top + ZONE);
-        p.text(
-            hint_font,
-            (lane_x + (lane_w - tw) * 0.5, y + ROW_HEIGHT * 0.5 - 7.0),
-            hint,
-            pal.hint_c(),
+            .unwrap_or(rect.y + ZONE);
+        let x = lane_x + (lane_w - tw) * 0.5;
+        text(frame, hint_font, (x, y + ROW_HEIGHT * 0.5 - 7.0), hint, pal.hint_c(), area);
+    }
+
+    // The playhead's line, over every lane. Its flag is drawn by the ruler.
+    let head_x = lane_x + t.playhead * pps;
+    if head_x >= lane_x - 1.0 && head_x <= lane_right + 1.0 {
+        frame.rect(
+            Rect::new(head_x - 0.75, rect.y, 1.5, lanes_bottom - rect.y),
+            pal.accent_c(),
         );
     }
 
-    // The playhead, over the ruler and every lane.
-    let head_x = lane_x + t.playhead * pps;
-    if head_x >= lane_x - 1.0 && head_x <= lane_right + 1.0 {
-        draw_playhead(p, pal, head_x, ruler_top, lanes_bottom);
-    }
-
-    draw_scale_bar(p, pal, lane_right, lanes_top, lanes_bottom, &layout);
-    draw_scrollbar(p, pal, w, h, lane_x, lane_w, t.seconds_visible);
-    draw_toolbar(p, pal, w, t);
+    draw_scale_bar(frame, pal, lane_right, rect.y, lanes_bottom, &layout);
 }
 
 // ——— The toolbar (`UI/TimelinePanel.swift:35`-`195`) ———
@@ -635,15 +821,18 @@ fn track_level(t: &Timeline<'_>, name: &str) -> f32 {
 
 // ——— The clips (`TimelineCanvas.swift:1902`-`2102`) ———
 
+#[allow(clippy::too_many_arguments)]
 fn draw_clip(
-    p: &mut Painter<'_>,
-    pal: Palette,
+    frame: &mut Frame<'_>,
+    t: &Timeline<'_>,
     clip: &Clip<'_>,
     row_y: f32,
     lane_x: f32,
     lane_right: f32,
     pps: f32,
+    area: Rect,
 ) {
+    let pal = t.palette;
     let left = lane_x + clip.start * pps;
     let right = left + (clip.duration * pps).max(1.0);
     // Cull what the lane can't show, with the 4 pt slack the canvas keeps (`:1905`).
@@ -663,36 +852,38 @@ fn draw_clip(
     } else {
         pal.clip(clip.kind)
     };
-    p.rounded(r, radius, base);
-    if cut_left || cut_right {
-        // The clamped end is a cut, not an edge: square its corners back off.
-        if cut_left {
-            p.rect(Rect::new(r.x, r.y, radius, r.h), base);
-        }
-        if cut_right {
-            p.rect(Rect::new(r.x + r.w - radius, r.y, radius, r.h), base);
-        }
-    }
+    // A clamped end is a cut, not an edge: its corners stay square.
+    let round = radius;
+    let radii = [
+        if cut_left { 0.0 } else { round },
+        if cut_right { 0.0 } else { round },
+        if cut_right { 0.0 } else { round },
+        if cut_left { 0.0 } else { round },
+    ];
+    frame.rect_corners(r, radii, base, area);
 
-    // What goes on the clip: pictures, bars, a colour, or nothing.
-    match clip.kind {
-        ClipKind::Video | ClipKind::Image => {
-            if !clip.offline {
-                draw_filmstrip(p, r, clip);
+    // What goes on the clip: pictures, bars, a colour, or nothing. Held inside the clip by
+    // `within`, which is what the canvas had to fake by drawing spans and masking corners.
+    frame.within(r, |frame| {
+        match clip.kind {
+            ClipKind::Video | ClipKind::Image => {
+                if !clip.offline {
+                    draw_filmstrip(frame, t, r, clip, area);
+                }
             }
+            ClipKind::Audio => draw_wave(frame, t, r, clip, lane_x, pps),
+            ClipKind::Solid => frame.rect(
+                Rect::new(r.x, r.y + r.h - 5.0, r.w, 5.0),
+                pal.clip_type(ClipKind::Solid),
+            ),
+            ClipKind::Text => {}
         }
-        ClipKind::Audio => draw_wave(p, r, clip, lane_x, pps),
-        ClipKind::Solid => p.rect(
-            Rect::new(r.x, r.y + r.h - 5.0, r.w, 5.0),
-            pal.clip_type(ClipKind::Solid),
-        ),
-        ClipKind::Text => {}
-    }
 
-    // The strip the name sits on: pictures get a dark band across their top (`:1964`).
-    if r.w > 26.0 && r.h > 20.0 && matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
-        p.rect(Rect::new(r.x, r.y, r.w, 17.0), Color::hex(0x000000).alpha(0.45));
-    }
+        // The strip the name sits on: pictures get a dark band across their top (`:1964`).
+        if r.w > 26.0 && r.h > 20.0 && matches!(clip.kind, ClipKind::Video | ClipKind::Image) {
+            frame.rect(Rect::new(r.x, r.y, r.w, 17.0), Color::hex(0x000000).alpha(0.45));
+        }
+    });
 
     // The name, and what has been done to the clip.
     if r.w > 26.0 && r.h > 20.0 {
@@ -709,55 +900,48 @@ fn draw_clip(
             lx = lx.max(fade_handle_x(r, clip.fade_in, true, pps) + 10.0);
         }
         let room = r.x + r.w - 8.0 - lx;
-        let shown = fit(p, font, &label, room);
+        let shown = fit(frame, font, &label, room);
         if !shown.is_empty() {
-            p.text(
-                font,
-                (lx, r.y + 2.5),
-                shown,
-                pal.text_c().alpha(0.95),
-            );
+            text(frame, font, (lx, r.y + 2.5), &shown, pal.text_c().alpha(0.95), area);
         }
     }
 
     // Text and solid clips carry their glyph on the right, as the design draws them.
     match clip.kind {
-        ClipKind::Text => clip_glyph(p, r, pal, true),
-        ClipKind::Solid => clip_glyph(p, r, pal, false),
+        ClipKind::Text => clip_glyph(frame, r, pal, true, area),
+        ClipKind::Solid => clip_glyph(frame, r, pal, false, area),
         _ => {}
     }
 
     // Fades, over the picture: a dark wedge under a white curve (`:2009`).
     if clip.fade_in > 0.0 {
-        draw_fade(p, r, clip.fade_in * pps, true);
+        draw_fade(frame, r, clip.fade_in * pps, true, area);
     }
     if clip.fade_out > 0.0 {
-        draw_fade(p, r, clip.fade_out * pps, false);
+        draw_fade(frame, r, clip.fade_out * pps, false, area);
     }
 
     // The gain line across an audio clip (`:2036`).
     if clip.kind == ClipKind::Audio && r.w > 8.0 && clip.gain_db.abs() > 0.05 {
         let y = (r.y + gain_norm(clip.gain_db) * r.h).round() + 0.5;
-        p.rect(
-            Rect::new(r.x, y, r.w, 1.0),
-            Color::hex(0xFFFFFF).alpha(0.5),
-        );
+        frame.rect(Rect::new(r.x, y, r.w, 1.0), Color::hex(0xFFFFFF).alpha(0.5));
     }
 
-    // The artwork squares off the rounded corners; put them back before the edge goes on.
+    // The artwork squares off the rounded corners of the fill; put them back before the edge goes
+    // on, over the lane the clip sits on.
     if radius > 0.5 {
-        mask_corners(p, r, radius, pal.lane_c());
+        mask_corners(frame, r, radius, pal.lane_c());
     }
     let (edge, width) = if clip.selected {
         (pal.selection_c(), 1.5)
     } else {
         (pal.clip_stroke_c(), 1.0)
     };
-    ring(p, r, radius, width, edge);
+    outline(frame, r, radius, width, edge, area);
 }
 
 /// The `TextFrameIcon` / `SolidIcon` a text or solid clip wears, quiet and right-aligned.
-fn clip_glyph(p: &mut Painter<'_>, r: Rect, pal: Palette, text: bool) {
+fn clip_glyph(frame: &mut Frame<'_>, r: Rect, pal: Palette, text_clip: bool, area: Rect) {
     let box_w = 14.0;
     if r.w < box_w + 16.0 {
         return;
@@ -769,34 +953,90 @@ fn clip_glyph(p: &mut Painter<'_>, r: Rect, pal: Palette, text: bool) {
         box_w,
     );
     let colour = pal.ink_at(0.32);
-    if text {
-        icons::draw_text_frame(p, rect, colour);
+    // `icons::draw_text_frame` and `draw_solid_frame`, in the frame's own primitives.
+    let pen = 1.3;
+    frame.rounded(rect, 2.2, colour);
+    if text_clip {
+        let inner = Rect::new(
+            rect.x + pen,
+            rect.y + pen,
+            (rect.w - pen * 2.0).max(0.0),
+            (rect.h - pen * 2.0).max(0.0),
+        );
+        let scale = inner.w.min(inner.h) / 16.0;
+        let ox = inner.x + (inner.w - 16.0 * scale) * 0.5;
+        let oy = inner.y + (inner.h - 16.0 * scale) * 0.5;
+        let at = |(x, y): (f32, f32)| (ox + x * scale, oy + y * scale);
+        let (a, b, c, d) = (
+            at((3.0, 13.5)),
+            at((7.0, 2.5)),
+            at((9.0, 2.5)),
+            at((13.0, 13.5)),
+        );
+        let (e, f) = (at((4.6, 9.5)), at((11.4, 9.5)));
+        let shapes = [
+            Stroke::Line(a.0, a.1, b.0, b.1),
+            Stroke::Line(b.0, b.1, c.0, c.1),
+            Stroke::Line(c.0, c.1, d.0, d.1),
+            Stroke::Line(e.0, e.1, f.0, f.1),
+        ];
+        frame.stroke(&shapes, 1.2, colour, area);
     } else {
-        icons::draw_solid_frame(p, rect, colour);
+        let inner = Rect::new(
+            rect.x + pen + 1.1,
+            rect.y + pen + 1.1,
+            (rect.w - (pen + 1.1) * 2.0).max(0.0),
+            (rect.h - (pen + 1.1) * 2.0).max(0.0),
+        );
+        frame.rounded(inner, 1.0, colour);
     }
 }
 
 /// `drawFilmstrip` (`:2182`): frames a tile wide, each with a 1 pt seam, only the visible ones.
-fn draw_filmstrip(p: &mut Painter<'_>, r: Rect, clip: &Clip<'_>) {
-    let art = art_for(clip.name);
-    let seed = seed_of(clip.name);
+///
+/// With [`Timeline::strip`] the tiles are the media's own frames; without it, or where ffmpeg had
+/// no picture for a cell, the tile falls back to the painted stand-in.
+fn draw_filmstrip(frame: &mut Frame<'_>, t: &Timeline<'_>, r: Rect, clip: &Clip<'_>, area: Rect) {
     let tile = (r.h * 1.15).max(28.0);
     let end = r.x + r.w;
+    let cells = match t.strip {
+        Some(strip) => {
+            let count = ((r.w / tile).ceil() as usize).max(1);
+            let scale = frame.scale();
+            let pw = ((tile * scale).round() as u32).max(1);
+            let ph = ((r.h * scale).round() as u32).max(1);
+            strip(clip, count, pw, ph)
+        }
+        None => Vec::new(),
+    };
+    let art = art_for(clip.name);
+    let seed = seed_of(clip.name);
     let mut x = r.x;
-    let mut index = 0u32;
+    let mut index = 0usize;
     while x < end {
         let frame_end = (x + tile - 1.0).min(end);
         let start = x.max(r.x);
         if frame_end > start {
-            draw_frame(
-                p,
-                Rect::new(start, r.y, frame_end - start, r.h),
-                art,
-                seed.wrapping_add(index.wrapping_mul(2654435761)),
-            );
+            let cell = Rect::new(start, r.y, frame_end - start, r.h);
+            match cells.get(index).and_then(Option::as_ref) {
+                Some(picture) => frame.pixels_scaled(
+                    cell,
+                    picture.width,
+                    picture.height,
+                    &picture.pixels,
+                    area,
+                ),
+                None => draw_frame(
+                    frame,
+                    cell,
+                    art,
+                    seed.wrapping_add((index as u32).wrapping_mul(2654435761)),
+                    area,
+                ),
+            }
         }
         if frame_end < end {
-            p.rect(
+            frame.rect(
                 Rect::new(frame_end, r.y, 1.0, r.h),
                 Color::hex(0x000000).alpha(0.35),
             );
@@ -806,8 +1046,7 @@ fn draw_filmstrip(p: &mut Painter<'_>, r: Rect, clip: &Clip<'_>) {
     }
 }
 
-/// The three looks the sample media stands in for. Real thumbnails come from the media, which the
-/// drawing side doesn't have; these are painted bands and silhouettes so the strip still reads.
+/// The three looks the sample media stands in for, until the media's own frames are there.
 #[derive(Clone, Copy, PartialEq)]
 enum Art {
     Sunset,
@@ -831,17 +1070,17 @@ fn art_for(name: &str) -> Art {
     }
 }
 
-fn draw_frame(p: &mut Painter<'_>, r: Rect, art: Art, seed: u32) {
+fn draw_frame(frame: &mut Frame<'_>, r: Rect, art: Art, seed: u32, area: Rect) {
     if r.w < 0.5 || r.h < 1.0 {
         return;
     }
     match art {
         Art::Sunset => {
-            bands(p, r, 0.0, 0.46, 0xE9D7C2, 0xD7A77E, 5);
-            bands(p, r, 0.46, 1.0, 0x8A5A3C, 0x2A1D16, 6);
+            bands(frame, r, 0.0, 0.46, 0xE9D7C2, 0xD7A77E, 5, area);
+            bands(frame, r, 0.46, 1.0, 0x8A5A3C, 0x2A1D16, 6, area);
         }
         Art::Ridge => {
-            bands(p, r, 0.0, 0.42, 0x78899A, 0xA6B3BD, 4);
+            bands(frame, r, 0.0, 0.42, 0x78899A, 0xA6B3BD, 4, area);
             // A ridge line drawn as columns, so its top wanders like a horizon.
             let ground = r.y + r.h * 0.64;
             let mut x = r.x;
@@ -852,20 +1091,20 @@ fn draw_frame(p: &mut Painter<'_>, r: Rect, art: Art, seed: u32) {
                         * (0.24
                             + 0.10 * (x * 0.09 + phase).sin()
                             + 0.06 * (x * 0.31 + phase * 2.0).sin());
-                p.rect(
+                frame.rect(
                     Rect::new(x, top, 3.0, (ground - top).max(0.0)),
                     Color::hex(0x414C56),
                 );
                 x += 3.0;
             }
-            bands(p, r, 0.64, 1.0, 0x45503F, 0x1C2019, 3);
+            bands(frame, r, 0.64, 1.0, 0x45503F, 0x1C2019, 3, area);
         }
         Art::Interior => {
-            bands(p, r, 0.0, 1.0, 0x1B1D22, 0x2B2F38, 6);
+            bands(frame, r, 0.0, 1.0, 0x1B1D22, 0x2B2F38, 6, area);
             // Someone sitting in the dark: shoulders, then a face.
             let cx = r.x + r.w * 0.44;
             let cy = r.y + r.h * 0.44;
-            p.rounded(
+            frame.rounded(
                 Rect::new(
                     cx - r.h * 0.24,
                     cy + r.h * 0.04,
@@ -876,7 +1115,7 @@ fn draw_frame(p: &mut Painter<'_>, r: Rect, art: Art, seed: u32) {
                 Color::hex(0x24262B),
             );
             let face = r.h * 0.15;
-            p.rounded(
+            frame.rounded(
                 Rect::new(cx - face * 0.5, cy - face * 0.5, face, face),
                 face * 0.5,
                 Color::hex(0x584C46),
@@ -887,13 +1126,14 @@ fn draw_frame(p: &mut Painter<'_>, r: Rect, art: Art, seed: u32) {
 
 /// A vertical run of flat bands between two colours, which is the gradient the canvas can't do.
 fn bands(
-    p: &mut Painter<'_>,
+    frame: &mut Frame<'_>,
     r: Rect,
     from: f32,
     to: f32,
     top: u32,
     bottom: u32,
     count: i32,
+    _area: Rect,
 ) {
     let (a, b) = (Color::hex(top), Color::hex(bottom));
     for i in 0..count {
@@ -901,7 +1141,7 @@ fn bands(
         let t1 = from + (to - from) * (i as f32 + 1.0) / count as f32;
         let y = r.y + r.h * t0;
         let h = (r.h * (t1 - t0)).max(1.0);
-        p.rect(
+        frame.rect(
             Rect::new(r.x, y, r.w, h + 0.6),
             a.mix(b, (i as f32 + 0.5) / count as f32),
         );
@@ -909,11 +1149,20 @@ fn bands(
 }
 
 /// `drawWaveform` (`:2251`): bars a bar apart, mirrored about the middle, with headroom.
-fn draw_wave(p: &mut Painter<'_>, r: Rect, clip: &Clip<'_>, lane_x: f32, pps: f32) {
+///
+/// With [`Timeline::peaks`] the bars are the media's own loudness; without it the painted swell
+/// stands in, as it does for the sample project's missing files.
+fn draw_wave(
+    frame: &mut Frame<'_>,
+    t: &Timeline<'_>,
+    r: Rect,
+    clip: &Clip<'_>,
+    lane_x: f32,
+    pps: f32,
+) {
     if r.h <= 8.0 {
         return;
     }
-    let seed = seed_of(clip.name);
     let gain = db_gain(clip.gain_db);
     let colour = Color::hex(0xDCDCD8).alpha(0.72);
     let mid = r.y + r.h * 0.5;
@@ -921,10 +1170,28 @@ fn draw_wave(p: &mut Painter<'_>, r: Rect, clip: &Clip<'_>, lane_x: f32, pps: f3
     let step = 3.0;
     let mut x = r.x + 4.0;
     let end = r.x + r.w - 2.0;
+
+    if let Some(peaks) = t.peaks {
+        let buckets = (((end - x) / step).ceil() as usize).max(1);
+        let values = peaks(clip, buckets);
+        if values.iter().any(|value| *value > 0.0) {
+            let mut index = 0;
+            while x < end {
+                let value = values.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let h = (value * gain * room).max(0.75);
+                frame.rect(Rect::new(x, mid - h, 1.6, h * 2.0), colour);
+                x += step;
+                index += 1;
+            }
+            return;
+        }
+    }
+
+    let seed = seed_of(clip.name);
     while x < end {
         let at = (x - lane_x) / pps;
         let h = (envelope(at, seed) * gain * room).max(0.75);
-        p.rect(Rect::new(x, mid - h, 1.6, h * 2.0), colour);
+        frame.rect(Rect::new(x, mid - h, 1.6, h * 2.0), colour);
         x += step;
     }
 }
@@ -967,7 +1234,7 @@ fn fade_handle_x(r: Rect, seconds: f32, fade_in: bool, pps: f32) -> f32 {
 }
 
 /// A fade: the darkening closed off under a white curve, sampled the way `drawClip` does (`:2009`).
-fn draw_fade(p: &mut Painter<'_>, r: Rect, width: f32, fade_in: bool) {
+fn draw_fade(frame: &mut Frame<'_>, r: Rect, width: f32, fade_in: bool, area: Rect) {
     if width <= 0.5 {
         return;
     }
@@ -983,7 +1250,7 @@ fn draw_fade(p: &mut Painter<'_>, r: Rect, width: f32, fade_in: bool) {
         let y = r.y + r.h - smooth(n) * r.h;
         let top = y.min(r.y + r.h);
         if top > r.y {
-            p.rect(
+            frame.rect(
                 Rect::new(x, r.y, 1.0, top - r.y),
                 Color::hex(0x000000).alpha(0.55),
             );
@@ -991,20 +1258,19 @@ fn draw_fade(p: &mut Painter<'_>, r: Rect, width: f32, fade_in: bool) {
         x += 1.0;
     }
 
-    // The curve itself.
+    // The curve itself, as one polyline of short segments.
     let steps = 24;
+    let mut shapes = Vec::with_capacity(steps);
     let mut previous: Option<(f32, f32)> = None;
     for i in 0..=steps {
         let n = i as f32 / steps as f32;
-        let point = (
-            edge + dir * n * width,
-            r.y + r.h - smooth(n) * r.h,
-        );
+        let point = (edge + dir * n * width, r.y + r.h - smooth(n) * r.h);
         if let Some(last) = previous {
-            p.line(last, point, 1.0, Color::hex(0xFFFFFF).alpha(0.85));
+            shapes.push(Stroke::Line(last.0, last.1, point.0, point.1));
         }
         previous = Some(point);
     }
+    frame.stroke(&shapes, 1.0, Color::hex(0xFFFFFF).alpha(0.85), area);
 }
 
 /// `FadeCurve.smooth` (`Project.swift:105`).
@@ -1030,19 +1296,19 @@ fn draw_playhead(p: &mut Painter<'_>, pal: Palette, x: f32, ruler_top: f32, bott
 /// The vertical handle on the right: how much of the track stack is in view. Every row fits here,
 /// so it runs the height the rows take up rather than the whole column.
 fn draw_scale_bar(
-    p: &mut Painter<'_>,
+    frame: &mut Frame<'_>,
     pal: Palette,
     x: f32,
     top: f32,
     bottom: f32,
     layout: &Rows,
 ) {
-    p.rect(Rect::new(x, top, ROW_SCALE, bottom - top), pal.bg_c());
-    p.rect(Rect::new(x, top, 1.0, bottom - top), pal.stroke_c());
+    frame.rect(Rect::new(x, top, ROW_SCALE, bottom - top), pal.bg_c());
+    frame.rect(Rect::new(x, top, 1.0, bottom - top), pal.stroke_c());
     let thumb_top = top + 3.0;
     let thumb_h = (layout.bottom - top - 3.0).clamp(28.0, (bottom - top - 6.0).max(28.0));
     let (thumb_x, thumb_w) = (x + 4.0, ROW_SCALE - 8.0);
-    p.rounded(
+    frame.rounded(
         Rect::new(thumb_x, thumb_top, thumb_w, thumb_h),
         thumb_w * 0.5,
         pal.ink_at(0.07),
@@ -1072,7 +1338,7 @@ fn draw_scrollbar(p: &mut Painter<'_>, pal: Palette, w: f32, h: f32, lane_x: f32
     }
 }
 
-// ——— Small drawing tools the canvas doesn't have ———
+// ——— Drawing tools: the canvas's, and their frame equivalents ———
 
 /// A rounded outline: four edges with the corners run as short arcs.
 fn ring(p: &mut Painter<'_>, r: Rect, radius: f32, width: f32, colour: Color) {
@@ -1109,9 +1375,34 @@ fn ring(p: &mut Painter<'_>, r: Rect, radius: f32, width: f32, colour: Color) {
     }
 }
 
+/// The same outline into the frame: one inset rounded rectangle, stroked.
+///
+/// `Painter` has no rounded stroke, so the canvas runs four edges and four arcs; a frame can say
+/// it outright. The rectangle is inset by half the pen so the stroke stays inside `r`, where the
+/// canvas's edge rectangles put it.
+fn outline(frame: &mut Frame<'_>, r: Rect, radius: f32, width: f32, colour: Color, area: Rect) {
+    let rad = radius.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+    if rad < 0.75 {
+        frame.rect(Rect::new(r.x, r.y, r.w, width), colour);
+        frame.rect(Rect::new(r.x, r.y + r.h - width, r.w, width), colour);
+        frame.rect(Rect::new(r.x, r.y, width, r.h), colour);
+        frame.rect(Rect::new(r.x + r.w - width, r.y, width, r.h), colour);
+        return;
+    }
+    let half = width * 0.5;
+    let inset = Rect::new(
+        r.x + half,
+        r.y + half,
+        (r.w - width).max(0.0),
+        (r.h - width).max(0.0),
+    );
+    let outline = Stroke::rounded_rect(inset, (rad - half).max(0.0));
+    frame.stroke(&outline, width, colour, area);
+}
+
 /// Paints the four corner notches of `r` back to `colour`: the artwork fills the rectangle the
-/// rounded fill left open, and there is no clip to hold it in.
-fn mask_corners(p: &mut Painter<'_>, r: Rect, radius: f32, colour: Color) {
+/// rounded fill left open.
+fn mask_corners(frame: &mut Frame<'_>, r: Rect, radius: f32, colour: Color) {
     let steps = radius.ceil() as i32;
     for i in 0..steps {
         let dy = i as f32 + 0.5;
@@ -1125,19 +1416,38 @@ fn mask_corners(p: &mut Painter<'_>, r: Rect, radius: f32, colour: Color) {
         }
         let y = r.y + i as f32;
         let bottom = r.y + r.h - 1.0 - i as f32;
-        p.rect(Rect::new(r.x, y, gap, 1.0), colour);
-        p.rect(Rect::new(r.x + r.w - gap, y, gap, 1.0), colour);
-        p.rect(Rect::new(r.x, bottom, gap, 1.0), colour);
-        p.rect(Rect::new(r.x + r.w - gap, bottom, gap, 1.0), colour);
+        frame.rect(Rect::new(r.x, y, gap, 1.0), colour);
+        frame.rect(Rect::new(r.x + r.w - gap, y, gap, 1.0), colour);
+        frame.rect(Rect::new(r.x, bottom, gap, 1.0), colour);
+        frame.rect(Rect::new(r.x + r.w - gap, bottom, gap, 1.0), colour);
+    }
+}
+
+/// Draws `text` as the canvas would at `cpui::Painter::text`: `(x, top)` of the line, not the
+/// baseline, so the two paths put a label in the same place.
+fn text(frame: &mut Frame<'_>, font: Font, at: (f32, f32), text: &str, colour: Color, area: Rect) {
+    let scale = frame.scale();
+    let ascent = frame.metrics(font).ascent;
+    let baseline = round_half_up((at.1 + ascent) * scale) / scale;
+    frame.text(font, (at.0, baseline), text, colour, area);
+}
+
+/// Rounds half up, as the renderer positions text: halves go away from zero.
+fn round_half_up(value: f32) -> f32 {
+    let floor = value.floor();
+    if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
     }
 }
 
 /// Cuts `text` to `max_w`, with an ellipsis. The canvas can't clip a string, so this does.
-fn fit(p: &Painter<'_>, font: Font, text: &str, max_w: f32) -> String {
+fn fit(frame: &mut Frame<'_>, font: Font, text: &str, max_w: f32) -> String {
     if max_w <= 6.0 || text.is_empty() {
         return String::new();
     }
-    if p.measure(font, text) <= max_w {
+    if frame.measure(font, text) <= max_w {
         return text.to_owned();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -1145,7 +1455,7 @@ fn fit(p: &Painter<'_>, font: Font, text: &str, max_w: f32) -> String {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         let candidate: String = chars[..mid].iter().collect::<String>() + "…";
-        if p.measure(font, &candidate) <= max_w && mid < chars.len() {
+        if frame.measure(font, &candidate) <= max_w && mid < chars.len() {
             lo = mid;
         } else {
             hi = mid - 1;

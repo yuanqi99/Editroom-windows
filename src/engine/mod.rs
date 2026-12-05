@@ -1,5 +1,5 @@
-//! Re-exports the modules' own items for callers that only need one name.
 #![allow(unused_imports)]
+//! Re-exports the modules' own items for callers that only need one name.
 //! The parts that touch media: probing what a file is, and (later) decoding frames, drawing
 //! waveforms, mixing audio and exporting.
 //!
@@ -7,11 +7,13 @@
 //! AVFoundation. `docs/spec-engine.md` §9 maps each macOS capability to its FFmpeg equivalent.
 
 pub mod clock;
+pub mod export;
 pub mod frame;
 pub mod peaks;
 pub mod probe;
 pub mod strip;
 
 pub use clock::{Clock, simple_time, timecode};
+pub use export::{Codec, ExportError, Plan, Quality, Settings, Shape, plan, run as run_export};
 pub use frame::{MediaError, Rgba, fit, frame_at, thumbnail, waveform};
 pub use probe::{MediaInfo, ProbeError, display_name, is_media, media_in, probe};

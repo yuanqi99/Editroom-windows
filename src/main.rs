@@ -59,6 +59,30 @@ fn main() -> Result<(), cpui::Error> {
         editor.clock.seek(at);
     }
 
+    // `--export <file>`: write the edit with ffmpeg, no window involved.
+    if let Some(path) = value_of("--export") {
+        let settings = engine::Settings::for_project(&editor.project, &path);
+        match engine::plan(&editor.project, &settings) {
+            Ok(plan) => {
+                println!("{}", plan.command());
+                let mut last = -1_i32;
+                let outcome = engine::run_export(&plan, |fraction| {
+                    let percent = (fraction * 100.0).round() as i32;
+                    if percent / 10 != last / 10 {
+                        last = percent;
+                        eprintln!("export {percent}%");
+                    }
+                });
+                match outcome {
+                    Ok(()) => println!("wrote {}", plan.output.display()),
+                    Err(error) => eprintln!("export failed: {error}"),
+                }
+            }
+            Err(error) => eprintln!("cannot plan the export: {error}"),
+        }
+        return Ok(());
+    }
+
     // `--shot <png>`: draw one frame into memory instead of opening a window, for comparing the
     // interface with the design.
     if let Some(path) = value_of("--shot") {

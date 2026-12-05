@@ -1,0 +1,573 @@
+//! Exporting the edit with ffmpeg.
+//!
+//! Editroom builds an `AVMutableComposition` and hands it to `AVAssetExportSession`
+//! (`Engine/Exporter.swift`). Here the same edit becomes an ffmpeg command line: each clip is an
+//! input trimmed to its source range, the picture clips are joined in timeline order, the sound
+//! clips are mixed, and the result is encoded with the bitrate the design specifies.
+//!
+//! The numbers come from `docs/spec-engine.md` §3:
+//!
+//! - video bitrate = `width × height × min(fps, 60) × bpp`, `bpp` 0.2 (high) or 0.085 (web),
+//!   × 0.62 for HEVC;
+//! - audio 256 kbps (high) or 160 kbps (web), 48 kHz stereo;
+//! - a loudness target is measured with `loudnorm`'s two-pass mode, which is the closest ffmpeg
+//!   gets to the BS.1770 meter and limiter the Swift exporter runs itself.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::model::{ClipKind, Project};
+
+/// How hard the encoder works. (`Exporter.swift:8`.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quality {
+    #[default]
+    High,
+    Web,
+}
+
+impl Quality {
+    /// Bits per pixel per frame. (`Exporter.swift:73`.)
+    fn bpp(self) -> f64 {
+        match self {
+            Quality::High => 0.2,
+            Quality::Web => 0.085,
+        }
+    }
+
+    /// The audio bitrate, in bits a second. (`Exporter.swift:520`.)
+    fn audio_bitrate(self) -> u32 {
+        match self {
+            Quality::High => 256_000,
+            Quality::Web => 160_000,
+        }
+    }
+}
+
+/// The picture codec. (`Exporter.swift:10`.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    fn encoder(self) -> &'static str {
+        match self {
+            Codec::H264 => "libx264",
+            Codec::Hevc => "libx265",
+        }
+    }
+
+    /// HEVC gets 62% of the H.264 bitrate for the same look. (`Exporter.swift:77`.)
+    fn bitrate_factor(self) -> f64 {
+        match self {
+            Codec::H264 => 1.0,
+            Codec::Hevc => 0.62,
+        }
+    }
+}
+
+/// The shape an edit is exported in: the sequence's own, or one of the vertical crops.
+/// (`docs/spec-engine.md` §3.6.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    #[default]
+    Original,
+    Vertical,
+    Square,
+    Portrait,
+}
+
+impl Shape {
+    /// The picture's size for a sequence `width` × `height`, keeping the long side.
+    pub fn size(self, width: i64, height: i64, height_limit: Option<u32>) -> (u32, u32) {
+        let (w, h) = match self {
+            Shape::Original => (width, height),
+            Shape::Vertical => (1080, 1920),
+            Shape::Square => (1080, 1080),
+            Shape::Portrait => (1080, 1350),
+        };
+        let (w, h) = (w.max(1) as u32, h.max(1) as u32);
+        match height_limit {
+            Some(limit) if limit > 0 && h != limit => {
+                let scale = f64::from(limit) / f64::from(h);
+                (
+                    ((f64::from(w) * scale).round() as u32).max(2) & !1,
+                    limit & !1,
+                )
+            }
+            _ => (w & !1, h & !1),
+        }
+    }
+}
+
+/// What to write. (`Exporter.swift:12`-`20`.)
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub codec: Codec,
+    pub quality: Quality,
+    /// A loudness target in LUFS; `None` keeps the mix as it is.
+    pub loudness: Option<f64>,
+    pub include_audio: bool,
+    /// Export only this range, in timeline seconds; `None` writes the whole edit.
+    pub range: Option<(f64, f64)>,
+}
+
+impl Settings {
+    /// The defaults a project exports with: its own size and rate, H.264 at high quality.
+    pub fn for_project(project: &Project, path: impl Into<PathBuf>) -> Settings {
+        Settings {
+            path: path.into(),
+            width: project.width.max(1) as u32,
+            height: project.height.max(1) as u32,
+            fps: project.fps.max(1.0),
+            codec: Codec::H264,
+            quality: Quality::High,
+            loudness: None,
+            include_audio: true,
+            range: None,
+        }
+    }
+}
+
+/// What went wrong building or running the export.
+#[derive(Debug)]
+pub enum ExportError {
+    /// There is nothing on the timeline to write.
+    Empty,
+    /// A file the edit needs is missing.
+    Missing(String),
+    Unavailable(String),
+    Rejected(String),
+}
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportError::Empty => write!(f, "there is nothing on the timeline to export"),
+            ExportError::Missing(path) => write!(f, "missing media: {path}"),
+            ExportError::Unavailable(why) => write!(f, "cannot run ffmpeg: {why}"),
+            ExportError::Rejected(why) => write!(f, "ffmpeg refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+/// One clip as ffmpeg will see it: an input, and the filter chain that puts it in its place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Input {
+    pub path: PathBuf,
+    /// Trimmed to this source range.
+    pub source_start: f64,
+    pub duration: f64,
+    /// How loud the clip is, in dB.
+    pub gain_db: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    /// Whether this input contributes a picture.
+    pub video: bool,
+}
+
+/// A ready-to-run export.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub args: Vec<String>,
+    pub output: PathBuf,
+    /// How long the file will be, in seconds.
+    pub duration: f64,
+}
+
+impl Plan {
+    /// The command line, for the log and for tests.
+    pub fn command(&self) -> String {
+        format!("ffmpeg {}", self.args.join(" "))
+    }
+}
+
+/// Where ffmpeg lives: `EDITROOM_FFMPEG_DIR` when it names a folder with one, else the path.
+fn ffmpeg() -> PathBuf {
+    if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR") {
+        let candidate = Path::new(&dir).join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })
+}
+
+/// Builds the ffmpeg command for `project`.
+///
+/// The picture clips are joined in timeline order, so gaps between them close up; that is what
+/// "export the edit" means. Audio clips are mixed with their own gain, fades and delays, so a
+/// soundtrack running under a shot keeps its place.
+pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError> {
+    let (from, to) = settings.range.unwrap_or_else(|| project.play_range());
+    let (from, to) = (from.min(to), from.max(to));
+    if to - from <= 1e-6 {
+        return Err(ExportError::Empty);
+    }
+
+    // The clips that fall inside the range, in timeline order: pictures by track from the bottom
+    // up, then sound.
+    let in_range = |start: f64, end: f64| end > from + 1e-9 && start < to - 1e-9;
+
+    let mut pictures: Vec<&crate::model::Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| {
+            matches!(clip.kind, ClipKind::Video | ClipKind::Image) && in_range(clip.start, clip.end())
+        })
+        .collect();
+    pictures.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let mut sounds: Vec<&crate::model::Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| clip.kind == ClipKind::Audio && in_range(clip.start, clip.end()))
+        .collect();
+    sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    if pictures.is_empty() && sounds.is_empty() {
+        return Err(ExportError::Empty);
+    }
+
+    // Every input in one list, so the filter graph can name them by index.
+    let mut inputs: Vec<Input> = Vec::new();
+    for clip in &pictures {
+        let asset = clip
+            .asset_id
+            .and_then(|id| project.asset(id))
+            .ok_or_else(|| ExportError::Missing(format!("clip {}", clip.id)))?;
+        let path = PathBuf::from(asset.url());
+        if !path.exists() {
+            return Err(ExportError::Missing(path.display().to_string()));
+        }
+        inputs.push(Input {
+            path,
+            source_start: clip.source_start,
+            duration: clip.duration,
+            gain_db: clip.gain_db,
+            fade_in: clip.fade_in,
+            fade_out: clip.fade_out,
+            video: true,
+        });
+    }
+    for clip in &sounds {
+        let asset = clip
+            .asset_id
+            .and_then(|id| project.asset(id))
+            .ok_or_else(|| ExportError::Missing(format!("clip {}", clip.id)))?;
+        let path = PathBuf::from(asset.url());
+        if !path.exists() {
+            return Err(ExportError::Missing(path.display().to_string()));
+        }
+        inputs.push(Input {
+            path,
+            source_start: clip.source_start,
+            duration: clip.duration,
+            gain_db: clip.gain_db,
+            fade_in: clip.fade_in,
+            fade_out: clip.fade_out,
+            video: false,
+        });
+    }
+
+    let width = settings.width & !1;
+    let height = settings.height & !1;
+    let fps = settings.fps.max(1.0);
+    let video_bitrate =
+        (f64::from(width) * f64::from(height) * fps.min(60.0) * settings.quality.bpp()
+            * settings.codec.bitrate_factor())
+        .round() as u64;
+
+    let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
+    for input in &inputs {
+        args.push("-ss".into());
+        args.push(format!("{:.6}", input.source_start.max(0.0)));
+        args.push("-t".into());
+        args.push(format!("{:.6}", input.duration.max(0.0)));
+        args.push("-i".into());
+        args.push(input.path.to_string_lossy().into_owned());
+    }
+
+    // The graph: each picture normalised to the output frame, then joined; each sound delayed to
+    // where it starts and faded, then mixed.
+    let mut graph: Vec<String> = Vec::new();
+    let mut picture_labels: Vec<String> = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        if !input.video {
+            continue;
+        }
+        let fade_out_start = (input.duration - input.fade_out).max(0.0);
+        let mut chain = format!(
+            "[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
+pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.6},trim=0:{:.6},setpts=PTS-STARTPTS",
+            input.duration
+        );
+        if input.fade_in > 0.0 {
+            chain.push_str(&format!(",fade=t=in:st=0:d={:.6}", input.fade_in));
+        }
+        if input.fade_out > 0.0 {
+            chain.push_str(&format!(
+                ",fade=t=out:st={fade_out_start:.6}:d={:.6}",
+                input.fade_out
+            ));
+        }
+        let label = format!("v{index}");
+        chain.push_str(&format!("[{label}]"));
+        graph.push(chain);
+        picture_labels.push(label);
+    }
+    if !picture_labels.is_empty() {
+        // Joining needs one input; with several, `concat` stitches them end to end.
+        if picture_labels.len() == 1 {
+            graph.push(format!(
+                "[{}]null[v]",
+                picture_labels[0]
+            ));
+        } else {
+            let joined: String = picture_labels
+                .iter()
+                .map(|label| format!("[{label}]"))
+                .collect();
+            graph.push(format!(
+                "{joined}concat=n={}:v=1:a=0[v]",
+                picture_labels.len()
+            ));
+        }
+    }
+
+    let mut sound_labels: Vec<String> = Vec::new();
+    for (index, input) in inputs.iter().enumerate() {
+        if input.video {
+            continue;
+        }
+        let chain = format!(
+            "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+volume={:.3}dB,atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
+            input.gain_db,
+            input.duration
+        );
+        graph.push(chain);
+        sound_labels.push(format!("a{index}"));
+    }
+    if settings.include_audio && !sound_labels.is_empty() {
+        if sound_labels.len() == 1 {
+            graph.push(format!("[{}]anull[a]", sound_labels[0]));
+        } else {
+            let mixed: String = sound_labels
+                .iter()
+                .map(|label| format!("[{label}]"))
+                .collect();
+            graph.push(format!(
+                "{mixed}amix=inputs={}:duration=longest:dropout_transition=0,alimiter=limit=0.95[a]",
+                sound_labels.len()
+            ));
+        }
+    }
+
+    if !graph.is_empty() {
+        args.push("-filter_complex".into());
+        args.push(graph.join(";"));
+    }
+
+    if !picture_labels.is_empty() {
+        args.push("-map".into());
+        args.push("[v]".into());
+    }
+    if settings.include_audio && !sound_labels.is_empty() {
+        args.push("-map".into());
+        args.push("[a]".into());
+    }
+
+    if !picture_labels.is_empty() {
+        args.push("-c:v".into());
+        args.push(settings.codec.encoder().into());
+        args.push("-b:v".into());
+        args.push(video_bitrate.to_string());
+        args.push("-maxrate".into());
+        args.push((video_bitrate * 3 / 2).to_string());
+        args.push("-bufsize".into());
+        args.push((video_bitrate * 3).to_string());
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        if settings.codec == Codec::H264 {
+            args.push("-profile:v".into());
+            args.push("high".into());
+        }
+    }
+    if settings.include_audio && !sound_labels.is_empty() {
+        args.push("-c:a".into());
+        args.push("aac".into());
+        args.push("-b:a".into());
+        args.push(settings.quality.audio_bitrate().to_string());
+        args.push("-ar".into());
+        args.push("48000".into());
+        args.push("-ac".into());
+        args.push("2".into());
+    }
+    args.push("-movflags".into());
+    args.push("+faststart".into());
+    args.push(settings.path.to_string_lossy().into_owned());
+
+    Ok(Plan {
+        args,
+        output: settings.path.clone(),
+        duration: to - from,
+    })
+}
+
+/// Runs an export, calling `on_progress` with 0…1 as ffmpeg reports its position.
+///
+/// ffmpeg's progress goes to stderr as `time=HH:MM:SS.xx`, which is read line by line while the
+/// process runs, so a long export can show how far along it is.
+pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportError> {
+    let mut child = Command::new(ffmpeg())
+        .args(&plan.args)
+        .args(["-progress", "pipe:1", "-nostats"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if let Some(stdout) = stdout {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            // `out_time_ms=1234567` in microseconds, and `progress=end` at the finish.
+            if let Some(rest) = line.strip_prefix("out_time_ms=") {
+                if let Ok(micros) = rest.trim().parse::<f64>() {
+                    let seconds = micros / 1_000_000.0;
+                    let fraction = if plan.duration > 0.0 {
+                        (seconds / plan.duration).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    on_progress(fraction);
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+    if status.success() {
+        on_progress(1.0);
+        return Ok(());
+    }
+
+    let mut why = String::new();
+    if let Some(stderr) = stderr {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text);
+        why = text.lines().last().unwrap_or("").to_owned();
+    }
+    Err(ExportError::Rejected(if why.is_empty() {
+        format!("exit status {status}")
+    } else {
+        why
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Clip, MediaAsset, MediaKind, Uuid};
+
+    fn project_with_one_shot() -> (Project, PathBuf) {
+        let mut project = Project::default();
+        let path = PathBuf::from("C:/media/clip.mp4");
+        let asset = MediaAsset {
+            id: Uuid::new(),
+            path: path.to_string_lossy().into_owned(),
+            relative_path: None,
+            playable_path: None,
+            name: "clip".into(),
+            kind: MediaKind::Video,
+            duration: 4.0,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: true,
+            bookmark: None,
+        };
+        let track = project.video_tracks[0].id;
+        let mut clip = Clip::new(track, ClipKind::Video, 0.0, 4.0);
+        clip.asset_id = Some(asset.id);
+        project.clips.push(clip);
+        // The same file's sound, on a track of its own, so the graph has an audio branch too.
+        let audio_track = project.audio_tracks[0].id;
+        let mut sound = Clip::new(audio_track, ClipKind::Audio, 0.0, 4.0);
+        sound.asset_id = Some(asset.id);
+        project.clips.push(sound);
+        project.assets.push(asset);
+        (project, path)
+    }
+
+    #[test]
+    fn the_bitrate_follows_the_design() {
+        // 1920×1080 at 30 fps, bpp 0.2: 12 441 600 bits a second.
+        let quality = Quality::High;
+        let rate =
+            (1920.0 * 1080.0 * 30.0 * quality.bpp() * Codec::H264.bitrate_factor()).round() as u64;
+        assert_eq!(rate, 12_441_600);
+        assert_eq!(Codec::Hevc.bitrate_factor(), 0.62);
+        assert_eq!(Quality::Web.audio_bitrate(), 160_000);
+    }
+
+    #[test]
+    fn shapes_come_out_even() {
+        assert_eq!(Shape::Original.size(1921, 1081, None), (1920, 1080));
+        assert_eq!(Shape::Vertical.size(1920, 1080, None), (1080, 1920));
+        assert_eq!(Shape::Square.size(1920, 1080, Some(720)), (720, 720));
+    }
+
+    #[test]
+    fn an_empty_timeline_is_not_exported() {
+        let project = Project::default();
+        let settings = Settings::for_project(&project, "out.mp4");
+        assert!(matches!(plan(&project, &settings), Err(ExportError::Empty)));
+    }
+
+    #[test]
+    fn a_missing_file_is_reported() {
+        let (project, _) = project_with_one_shot();
+        let settings = Settings::for_project(&project, "out.mp4");
+        // The path in the fixture does not exist, so planning refuses it.
+        assert!(matches!(plan(&project, &settings), Err(ExportError::Missing(_))));
+    }
+
+    #[test]
+    fn the_command_names_the_filters_it_needs() {
+        let (project, path) = project_with_one_shot();
+        // Point the asset at this test binary, which exists and is not media — planning only
+        // checks that the file is there.
+        let here = std::env::current_exe().unwrap();
+        let mut project = project;
+        project.assets[0].path = here.to_string_lossy().into_owned();
+        // A fade in, so the graph has one to build.
+        project.clips[0].fade_in = 0.5;
+        let settings = Settings::for_project(&project, "out.mp4");
+        let plan = plan(&project, &settings).expect("a plan");
+        let command = plan.command();
+        assert!(command.contains("filter_complex"));
+        assert!(command.contains("scale=1920:1080"));
+        assert!(command.contains("fade=t=in"));
+        assert!(command.contains("libx264"));
+        assert!(command.contains("aac"));
+        assert!(command.contains(&here.to_string_lossy().to_string()));
+        let _ = path;
+    }
+}

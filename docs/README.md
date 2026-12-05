@@ -16,6 +16,7 @@ cargo build
 .\..\_build\target\debug\editroom.exe --open x.room       # 打开真实工程
 .\..\_build\target\debug\editroom.exe --open x.room --at 1.5 --shot out.png   # 在 1.5 秒处离屏出图
 .\..\_build\target\debug\editroom.exe --probe clip.mp4    # 只看 ffprobe 报什么
+.\..\_build\target\debug\editroom.exe --open x.room --export out.mp4   # 用 ffmpeg 把剪辑导成 MP4
 ```
 
 `--shot` 把界面直接画进内存再交给 ffmpeg 存 PNG，不需要窗口、不需要桌面会话，是**验收外观的主手段**：每次改动后渲染一张，和 `../Editroom/design/redesign-mock.png` 对照。
@@ -56,7 +57,7 @@ docs/
 | M2 | 数据模型：Project/Clip/Track/Marker/Caption/SpeedRamp/ColorGrade，`.room` JSON 读写，快照撤销栈，编辑操作（切割/删除/波纹/闭合/覆盖） | **完成** |
 | M3 | FFmpeg 探测与取帧、波形峰值、播放时钟；编辑器改为 Project 驱动，预览显示真帧，`--open` 读 `.room` | **完成** |
 | M4 | 编辑交互：选择/拖动/裁剪/播放头/框选（`ui/hit.rs` 命中测试与手势机，已接入） | **完成** |
-| M5 | 导出：合成滤镜图、编码、响度（−14 LUFS 等）、宽高比 reframe | 待开始 |
+| M5 | 导出：滤镜图合成、H.264/HEVC 编码、AAC 混音、按设计的码率；响度与 reframe 待补 | 进行中（--export 可用） |
 | M6 | 颜色/速度曲线/转场/字幕 | 待开始 |
 | M7 | Magic（AI）与 MCP 服务端（44 个工具，`docs/spec-engine.md` §8） | 待开始 |
 

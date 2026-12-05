@@ -18,7 +18,7 @@ use crate::theme::{self, AppTheme, ClipKind, Palette, hairline};
 use crate::ui::inspector::{self, Inspector};
 use crate::ui::library::{self, Library, MediaItem, ThumbLook};
 use crate::ui::preview::{self, Preview};
-use crate::ui::timeline::{self, Clip as TimelineClip, Timeline, TrackHeader};
+use crate::ui::timeline::{self, Clip as TimelineClip, StripCell, Timeline, TrackHeader};
 use crate::ui::title_bar::{self, TitleBar};
 
 /// `PanelLayout.libraryWidth` (`Model/Workspace.swift`), clamped as `ContentView.swift:34` does.
@@ -72,6 +72,150 @@ pub struct EditroomApp {
     pub frame_revision: u64,
     /// The timeline gesture in progress: a click, a drag, a trim, the playhead, a marquee.
     gesture: crate::ui::hit::Gesture,
+    /// The timeline's rows, owned: `ui` fills them, `paint` reads them, because the lane area is
+    /// a `custom_area` painted after `ui` has returned and cannot borrow the project.
+    timeline_rows: TimelineRows,
+}
+
+/// One track, owned: what the timeline's header column draws, without borrowing the project.
+struct TrackRow {
+    name: String,
+    kind: ClipKind,
+    muted: bool,
+    solo: bool,
+    locked: bool,
+    hidden: bool,
+    volume_db: f32,
+}
+
+/// The media a clip draws from: its file, the span of it the clip covers, and whether it is there.
+struct ClipMedia {
+    path: PathBuf,
+    /// Where in the source the clip starts, and how much of it it takes, in seconds.
+    start: f64,
+    span: f64,
+    /// Whether the file is on disk. A clip whose media has gone draws its stand-in instead.
+    online: bool,
+}
+
+/// One clip, owned.
+struct ClipRow {
+    track: String,
+    start: f32,
+    duration: f32,
+    kind: ClipKind,
+    name: String,
+    speed: f32,
+    selected: bool,
+    fade_in: f32,
+    fade_out: f32,
+    offline: bool,
+    gain_db: f32,
+    media: Option<ClipMedia>,
+}
+
+/// The timeline's rows, owned by the app.
+///
+/// The panels are normally handed borrowed rows derived from the project every frame (see the
+/// module comment). The lanes cannot work that way: they are a `custom_area`, and cpui calls
+/// `App::paint` for them after `ui` has returned, so the `Timeline` it draws from has to outlive
+/// `ui`'s stack. These rows are the owned form — `ui` refills them from the project each frame and
+/// `paint` borrows them to build that `Timeline`. They are a copy of the project, never a second
+/// truth: nothing writes to them but `ui`, and the project is still what an edit changes.
+#[derive(Default)]
+struct TimelineRows {
+    tracks: Vec<TrackRow>,
+    clips: Vec<ClipRow>,
+}
+
+impl TimelineRows {
+    /// The headers the panel draws, borrowing the owned rows.
+    fn headers(&self) -> Vec<TrackHeader<'_>> {
+        self.tracks
+            .iter()
+            .map(|track| TrackHeader {
+                name: &track.name,
+                kind: track.kind,
+                muted: track.muted,
+                solo: track.solo,
+                locked: track.locked,
+                hidden: track.hidden,
+                level: 0.0,
+                volume_db: track.volume_db,
+            })
+            .collect()
+    }
+
+    /// The clips the lanes draw, borrowing the owned rows. `media` is the row's index, which is
+    /// how the strip and peaks callbacks find the file again.
+    fn clips(&self) -> Vec<TimelineClip<'_>> {
+        self.clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| TimelineClip {
+                track: &clip.track,
+                start: clip.start,
+                duration: clip.duration,
+                kind: clip.kind,
+                name: &clip.name,
+                speed: clip.speed,
+                selected: clip.selected,
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                offline: clip.offline,
+                gain_db: clip.gain_db,
+                media: clip.media.as_ref().map(|_| index),
+            })
+            .collect()
+    }
+
+    /// The media behind a clip, by the key it carries.
+    fn media(&self, clip: &TimelineClip<'_>) -> Option<&ClipMedia> {
+        clip.media
+            .and_then(|index| self.clips.get(index))
+            .and_then(|row| row.media.as_ref())
+    }
+
+    /// [`Timeline::strip`]: `count` pictures of the clip's media across it, a hole where ffmpeg
+    /// had none. Nothing is decoded while the file is missing, so the sample project draws its
+    /// stand-in without shelling out.
+    fn strip(
+        &self,
+        clip: &TimelineClip<'_>,
+        count: usize,
+        width: u32,
+        height: u32,
+    ) -> Vec<Option<StripCell>> {
+        let Some(media) = self.media(clip) else {
+            return vec![None; count];
+        };
+        if !media.online || count == 0 || width == 0 || height == 0 {
+            return vec![None; count];
+        }
+        (0..count)
+            .map(|cell| {
+                let at = media.start + media.span * (cell as f64 / count as f64);
+                crate::engine::frame_at(&media.path, at, width, height)
+                    .ok()
+                    .map(|rgba| StripCell {
+                        width: rgba.width,
+                        height: rgba.height,
+                        pixels: rgba.pixels,
+                    })
+            })
+            .collect()
+    }
+
+    /// [`Timeline::peaks`]: the clip's loudness across the span it covers.
+    fn peaks(&self, clip: &TimelineClip<'_>, buckets: usize) -> Vec<f32> {
+        let Some(media) = self.media(clip) else {
+            return Vec::new();
+        };
+        if !media.online || buckets == 0 {
+            return Vec::new();
+        }
+        crate::engine::waveform(&media.path, buckets, media.start, media.span)
+    }
 }
 
 impl Default for EditroomApp {
@@ -109,6 +253,7 @@ impl EditroomApp {
             preview_from: None,
             frame_revision: 0,
             gesture: crate::ui::hit::Gesture::new(),
+            timeline_rows: TimelineRows::default(),
         }
     }
 
@@ -283,23 +428,114 @@ impl EditroomApp {
             ProjectClipKind::Solid => ClipKind::Solid,
         }
     }
+
+    /// Refills [`EditroomApp::timeline_rows`] from the project, once per frame.
+    ///
+    /// The rows are what the timeline's canvases are drawn from in `ui`, and what the lane area is
+    /// drawn from in `paint`; both get the same borrows, so the two halves of the panel can never
+    /// disagree. Everything here is derived from the project and nothing is written back to it.
+    fn fill_timeline_rows(&mut self) {
+        let mut tracks: Vec<TrackRow> = Vec::new();
+        // V1 is the bottom video track, so the rows read top-down from the last one.
+        for (index, track) in self.project.video_tracks.iter().rev().enumerate() {
+            tracks.push(TrackRow {
+                name: format!("V{}", self.project.video_tracks.len() - index),
+                kind: ClipKind::Video,
+                muted: track.muted,
+                solo: track.solo,
+                locked: track.locked,
+                hidden: track.hidden,
+                volume_db: track.gain_db as f32,
+            });
+        }
+        for (index, track) in self.project.audio_tracks.iter().enumerate() {
+            tracks.push(TrackRow {
+                name: format!("A{}", index + 1),
+                kind: ClipKind::Audio,
+                muted: track.muted,
+                solo: track.solo,
+                locked: track.locked,
+                hidden: track.hidden,
+                volume_db: track.gain_db as f32,
+            });
+        }
+
+        let mut clips: Vec<ClipRow> = Vec::with_capacity(self.project.clips.len());
+        for clip in &self.project.clips {
+            let asset = clip.asset_id.and_then(|id| self.project.asset(id));
+            let path = asset.map(|asset| PathBuf::from(asset.url()));
+            let online = path
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            clips.push(ClipRow {
+                track: self.track_name(clip.track_id),
+                start: clip.start as f32,
+                duration: clip.duration as f32,
+                kind: EditroomApp::timeline_kind(clip.kind),
+                name: self.clip_name(clip),
+                speed: clip.speed as f32,
+                selected: self.selection.contains(&clip.id),
+                fade_in: clip.fade_in as f32,
+                fade_out: clip.fade_out as f32,
+                // A clip is offline when its project was opened from disk and the file it names
+                // is no longer there. The sample project's media never existed.
+                offline: self.path.is_some() && path.as_ref().is_some_and(|path| !path.exists()),
+                gain_db: clip.gain_db as f32,
+                media: path.map(|path| ClipMedia {
+                    path,
+                    start: clip.source_start,
+                    span: clip.duration * clip.speed,
+                    online,
+                }),
+            });
+        }
+
+        self.timeline_rows.tracks = tracks;
+        self.timeline_rows.clips = clips;
+    }
 }
 
 impl App for EditroomApp {
-    /// The viewer's picture. `custom_area` hands its rectangle here, and the decoded frame goes
-    /// straight into the window's pixels.
+    /// The viewer's picture, and the timeline's lanes. `custom_area` hands each area's rectangle
+    /// here, and what it draws goes straight into the window's pixels: the decoded frame for the
+    /// viewer, the clips for the lanes.
     fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
-        if tag != crate::ui::screen::TAG {
+        if tag == crate::ui::screen::TAG {
+            let title = self.title_at(self.clock.time());
+            let screen = crate::ui::screen::Screen {
+                palette: self.palette(),
+                picture: self.preview_frame.as_ref(),
+                title: &title,
+                empty: "No clip in the viewer",
+            };
+            crate::ui::screen::draw(frame, rect, &screen);
             return;
         }
-        let title = self.title_at(self.clock.time());
-        let screen = crate::ui::screen::Screen {
-            palette: self.palette(),
-            picture: self.preview_frame.as_ref(),
-            title: &title,
-            empty: "No clip in the viewer",
-        };
-        crate::ui::screen::draw(frame, rect, &screen);
+        if tag == timeline::LANES_TAG {
+            // The rows `ui` filled this frame, borrowed for as long as this frame's `Timeline`.
+            let rows = &self.timeline_rows;
+            let headers = rows.headers();
+            let clips = rows.clips();
+            let strip = |clip: &TimelineClip<'_>, count: usize, width: u32, height: u32| {
+                rows.strip(clip, count, width, height)
+            };
+            let peaks =
+                |clip: &TimelineClip<'_>, buckets: usize| rows.peaks(clip, buckets);
+            let timeline = Timeline {
+                palette: self.palette(),
+                tracks: &headers,
+                clips: &clips,
+                seconds_visible: self.seconds_visible,
+                playhead: self.clock.time() as f32,
+                snapping: self.snapping,
+                sticky: self.sticky,
+                skimming: self.skimming,
+                tool_cut: self.tool_cut,
+                strip: Some(&strip),
+                peaks: Some(&peaks),
+            };
+            timeline::paint_lanes(frame, rect, &timeline);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -467,84 +703,16 @@ impl App for EditroomApp {
                 self.timeline_height = (window_h - y).clamp(TIMELINE_MIN, ceiling);
             }
             {
-                // The timeline's tracks, top row first: video bottom-up, then audio top-down.
-                let mut headers: Vec<TrackHeader<'_>> = Vec::new();
-                let mut names: Vec<String> = Vec::new();
-                for (index, track) in self.project.video_tracks.iter().rev().enumerate() {
-                    names.push(format!("V{}", self.project.video_tracks.len() - index));
-                }
-                for (index, _) in self.project.audio_tracks.iter().enumerate() {
-                    names.push(format!("A{}", index + 1));
-                }
-                let video_names = self.project.video_tracks.len();
-                for (index, track) in self.project.video_tracks.iter().rev().enumerate() {
-                    headers.push(TrackHeader {
-                        name: &names[index],
-                        kind: ClipKind::Video,
-                        muted: track.muted,
-                        solo: track.solo,
-                        locked: track.locked,
-                        hidden: track.hidden,
-                        level: 0.0,
-                        volume_db: track.gain_db as f32,
-                    });
-                }
-                for (index, track) in self.project.audio_tracks.iter().enumerate() {
-                    headers.push(TrackHeader {
-                        name: &names[video_names + index],
-                        kind: ClipKind::Audio,
-                        muted: track.muted,
-                        solo: track.solo,
-                        locked: track.locked,
-                        hidden: track.hidden,
-                        level: 0.0,
-                        volume_db: track.gain_db as f32,
-                    });
-                }
-
-                let clip_names: Vec<String> = self
-                    .project
-                    .clips
-                    .iter()
-                    .map(|clip| self.clip_name(clip))
-                    .collect();
-                let clip_tracks: Vec<String> = self
-                    .project
-                    .clips
-                    .iter()
-                    .map(|clip| self.track_name(clip.track_id))
-                    .collect();
-                let clips: Vec<TimelineClip<'_>> = self
-                    .project
-                    .clips
-                    .iter()
-                    .zip(clip_names.iter())
-                    .zip(clip_tracks.iter())
-                    .map(|((clip, name), track)| TimelineClip {
-                        track,
-                        start: clip.start as f32,
-                        duration: clip.duration as f32,
-                        kind: EditroomApp::timeline_kind(clip.kind),
-                        name,
-                        speed: clip.speed as f32,
-                        selected: self.selection.contains(&clip.id),
-                        fade_in: clip.fade_in as f32,
-                        fade_out: clip.fade_out as f32,
-                        // A clip is offline when its project was opened from disk and the file it
-                        // names is no longer there. The sample project's media never existed.
-                        offline: self.path.is_some()
-                            && clip
-                                .asset_id
-                                .and_then(|id| self.project.asset(id))
-                                .is_some_and(|asset| !std::path::Path::new(asset.url()).exists()),
-                        gain_db: clip.gain_db as f32,
-                    })
-                    .collect();
-
+                // The timeline's rows, top row first: video bottom-up, then audio top-down.
+                // They are owned, because the lane area `paint` fills reads them after this
+                // function has returned: see `TimelineRows`.
+                self.fill_timeline_rows();
+                let headers = self.timeline_rows.headers();
+                let clips = self.timeline_rows.clips();
                 timeline::draw(
                     ui,
                     self.timeline_height_for(window_h),
-                    Timeline {
+                    &Timeline {
                         palette: p,
                         tracks: &headers,
                         clips: &clips,
@@ -554,6 +722,10 @@ impl App for EditroomApp {
                         sticky: self.sticky,
                         skimming: self.skimming,
                         tool_cut: self.tool_cut,
+                        // The lanes are painted by `App::paint`, which asks for these itself;
+                        // the toolbar, the ruler and the headers draw no pictures.
+                        strip: None,
+                        peaks: None,
                     },
                 );
             }
