@@ -1,0 +1,13 @@
+//! The parts that touch media: probing what a file is, and (later) decoding frames, drawing
+//! waveforms, mixing audio and exporting.
+//!
+//! Everything here shells out to FFmpeg, which is what the editor ships on Windows instead of
+//! AVFoundation. `docs/spec-engine.md` §9 maps each macOS capability to its FFmpeg equivalent.
+
+pub mod clock;
+pub mod frame;
+pub mod probe;
+
+pub use clock::{Clock, simple_time, timecode};
+pub use frame::{MediaError, Rgba, fit, frame_at, thumbnail, waveform};
+pub use probe::{MediaInfo, ProbeError, display_name, is_media, media_in, probe};

@@ -8,6 +8,8 @@ description = "Editroom, rebuilt on cpui: a video editor rendered on the CPU."
 
 [dependencies]
 cpui = { path = "../cpui/crates/cpui", version = "0.1.3", features = ["png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [lints.rust]
 unsafe_code = "deny"

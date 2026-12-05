@@ -1,6 +1,8 @@
 //! Editroom, rebuilt on cpui: fast, powerful video editing, rendered on the CPU.
 
 mod app;
+mod engine;
+mod model;
 mod shot;
 mod theme;
 mod ui;
@@ -13,6 +15,22 @@ const WINDOW_H: f32 = 900.0;
 
 fn main() -> Result<(), cpui::Error> {
     let args: Vec<String> = std::env::args().collect();
+
+    // `--probe <file>`: what ffprobe makes of a media file, without opening the editor.
+    if let Some(at) = args.iter().position(|a| a == "--probe") {
+        let Some(path) = args.get(at + 1) else {
+            eprintln!("usage: editroom --probe <file>");
+            return Ok(());
+        };
+        match engine::probe(std::path::Path::new(path)) {
+            Ok(info) => println!(
+                "{} | {:.3}s | {}x{} @ {:.3} fps | audio {}",
+                info.name, info.duration, info.width, info.height, info.fps, info.has_audio
+            ),
+            Err(error) => eprintln!("{error}"),
+        }
+        return Ok(());
+    }
 
     // `--shot <png>`: draw one frame into memory instead of opening a window, for comparing the
     // interface with the design.
