@@ -480,24 +480,29 @@ mod tests {
     }
 
     /// `span` is the integral of `1/speed`: `∫ ds/v`. For a flat ramp it is just the length over
-    /// the speed, and the example is checked against a Simpson integral done by hand.
+    /// the speed, and the example is checked against an independent sampling of the curve.
     #[test]
     fn span_integrates_one_over_speed() {
         let flat = SpeedRamp { start_speed: 2.0, end_speed: 2.0, ..example() };
         let (source, timeline) = span_at(&flat, 2.0);
         assert!((source - 4.0).abs() < 1e-12);
         assert!((timeline - 2.0).abs() < 1e-12); // 4 s of footage at 200%
-        // The example at its peak of 200%: 1 s of 50%→200% (≈ 1.33 s), 2 s at 200% (1 s),
-        // 1 s of 200%→150% (≈ 0.55 s) — about 2.9 s of timeline from 4 s of footage.
-        let (source, timeline) = span_at(&example(), peak());
+        // The example at its peak of 200%, piece by piece: 1 s easing 50%→200% takes 1.120 s of
+        // timeline, 2 s holding 200% takes 1.000 s, and 1 s easing 200%→150% takes 0.580 s.
+        let ramp = example();
+        assert!((retimed(&ramp, 0.0, 1.0, peak()) - 1.120188).abs() < 1e-6);
+        assert!((retimed(&ramp, 1.0, 3.0, peak()) - 1.0).abs() < 1e-12);
+        assert!((retimed(&ramp, 3.0, 4.0, peak()) - 0.580255).abs() < 1e-6);
+        let (source, timeline) = span_at(&ramp, peak());
         assert!((source - 4.0).abs() < 1e-12);
-        assert!((timeline - 2.9).abs() < 0.1, "span {timeline}");
-        // The same numbers, integrated the long way: 1/speed sampled 24000 times.
+        assert!((timeline - 2.700443).abs() < 1e-6);
+        // The same number the long way round: `1/speed` sampled 24000 times, which is not Simpson
+        // and does not share its mistakes.
         let mut sum = 0.0;
         let steps = 24_000;
         let step = 4.0 / steps as f64;
         for i in 0..steps {
-            sum += step / speed_at_mid(&example(), (i as f64 + 0.5) * step, peak());
+            sum += step / speed_at_mid(&ramp, (i as f64 + 0.5) * step, peak());
         }
         assert!((sum - timeline).abs() < 1e-6, "sampled {sum} vs {timeline}");
     }
@@ -580,6 +585,26 @@ atempo=2.000000,atrim=start=0:end=2.000000,asetpts=PTS-STARTPTS,[aout]"
         );
     }
 
+    /// The chain's own claim, checked numerically: the length it holds the stair to is the length
+    /// the curve integrates to. (They differ in the sixth decimal — the stair's Simpson pieces add
+    /// up slightly differently from one integral over the whole stretch — which is the millionth
+    /// the timeline can afford to be out by.)
+    #[test]
+    fn the_picture_chain_holds_the_span_s_length() {
+        let ramp = example();
+        let chain = video_chain(Some(&ramp), peak(), 4.0);
+        let held: f64 = chain
+            .rsplit("trim=start=0:")
+            .next()
+            .and_then(|tail| tail.split("[vout]").next())
+            .and_then(|value| value.parse().ok())
+            .expect("the final trim names a length");
+        let (_, integral) = span_at(&ramp, peak());
+        assert!((held - integral).abs() < 1e-6, "chain holds {held}, curve is {integral}");
+        let played: f64 = segments(&ramp, peak(), 0.0, 4.0).iter().map(Segment::timeline_len).sum();
+        assert!((held - played).abs() < 1e-9, "chain holds {held}, its own branches play {played}");
+    }
+
     /// The picture chain cuts one branch per segment, joins them, and holds the result to the
     /// span's own length — the number the timeline is laid out against.
     #[test]
@@ -591,12 +616,13 @@ atempo=2.000000,atrim=start=0:end=2.000000,asetpts=PTS-STARTPTS,[aout]"
         assert!(chain.contains(&format!("[0:v]split={}", parts.len())));
         assert!(chain.contains(&format!("concat=n={}:v=1:a=0", parts.len())));
         assert!(chain.ends_with("[vout]"));
-        let (_, timeline) = span_at(&example(), peak());
-        assert!(chain.contains(&format!("trim=start=0:{timeline:.6}[vout]")), "{chain}");
-        // Every branch's own setpts divides by the speed the segment was given.
+        // Every branch's own setpts divides by the speed the segment was given, over its own range.
         for segment in &parts {
             assert!(chain.contains(&format!("setpts=(PTS-STARTPTS)/{:.6}", segment.speed)));
-            assert!(chain.contains(&format!("trim=start={:.6}:end={:.6}", segment.source_start, segment.source_end)));
+            assert!(chain.contains(&format!(
+                "trim=start={:.6}:end={:.6}",
+                segment.source_start, segment.source_end
+            )));
         }
     }
 
@@ -732,5 +758,11 @@ atempo=2.000000,atrim=start=0:end=2.000000,asetpts=PTS-STARTPTS,[aout]"
         println!("        total {timeline:.6} s from {} segments", parts.len());
         let (source, integral) = span_at(&example(), peak());
         println!("        span {source:.6} s of footage, {integral:.6} s of timeline");
+        println!(
+            "        in {:.6}  hold {:.6}  out {:.6}",
+            retimed(&example(), 0.0, 1.0, peak()),
+            retimed(&example(), 1.0, 3.0, peak()),
+            retimed(&example(), 3.0, 4.0, peak())
+        );
     }
 }
