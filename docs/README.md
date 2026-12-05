@@ -61,8 +61,8 @@ docs/
 | M3 | FFmpeg 探测与取帧、波形峰值、播放时钟；编辑器改为 Project 驱动，预览显示真帧，`--open` 读 `.room` | **完成** |
 | M4 | 编辑交互：选择/拖动/裁剪/播放头/框选（`ui/hit.rs` 命中测试与手势机，已接入） | **完成** |
 | M5 | 导出：滤镜图合成、H.264/HEVC 编码、AAC 混音、按设计的码率；响度与 reframe 待补 | 进行中（--export 可用） |
-| M6 | 导出层：片段速度（`setpts` + `atempo`）、转场（`xfade`：dissolve/dip/wipe）；颜色与字幕待做 | 进行中 |
-| M7 | MCP 服务端：JSON-RPC over stdio，58 个工具（24 个已实现）；Magic（AI）待做 | 进行中 |
+| M6 | 导出层：片段速度、转场、调色与色阶、文字/纯色层烧录（drawtext overlay）、区间裁切 | 进行中（速度曲线 ramp 与字幕轨待做） |
+| M7 | MCP 服务端：JSON-RPC over stdio，58 个工具里 49 个已实现；Magic（AI）待做 | 进行中 |
 
 ## 现在的规模
 
