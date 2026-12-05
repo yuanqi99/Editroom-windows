@@ -2,6 +2,7 @@
 
 mod app;
 mod engine;
+mod mcp;
 mod model;
 mod shot;
 mod theme;
@@ -23,6 +24,17 @@ fn main() -> Result<(), cpui::Error> {
             .and_then(|at| args.get(at + 1))
             .cloned()
     };
+
+    // `--mcp [project.room]`: serve the MCP tools on stdin/stdout, no window involved.
+    if args.iter().any(|argument| argument == "--mcp") {
+        let project = value_of("--mcp")
+            .filter(|value| !value.starts_with("--"))
+            .map(PathBuf::from);
+        if let Err(error) = mcp::serve(project) {
+            eprintln!("mcp: {error}");
+        }
+        return Ok(());
+    }
 
     // `--probe <file>`: what ffprobe makes of a media file, without opening the editor.
     if let Some(path) = value_of("--probe") {
