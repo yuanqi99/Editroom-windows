@@ -122,6 +122,9 @@ pub struct Settings {
     /// Where the crop's centre sits, 0…1 across and down. `(0.5, 0.5)` is the middle.
     /// (`Exporter.swift:22`, `reframe`.)
     pub reframe: (f64, f64),
+    /// Burn the caption track into the picture, from the transcripts cached beside each clip's
+    /// media. A clip only carries captions when it is marked `captioned`.
+    pub captions: bool,
 }
 
 impl Settings {
@@ -139,6 +142,7 @@ impl Settings {
             range: None,
             shape: Shape::Original,
             reframe: (0.5, 0.5),
+            captions: false,
         }
     }
 }
@@ -194,6 +198,8 @@ pub struct Plan {
     pub output: PathBuf,
     /// How long the file will be, in seconds.
     pub duration: f64,
+    /// Files that must exist before ffmpeg runs, and are removed after: subtitle scripts.
+    pub aux_files: Vec<(PathBuf, String)>,
 }
 
 impl Plan {
@@ -402,6 +408,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
     // The graph: each picture normalised to the output frame, then joined; each sound delayed to
     // where it starts and faded, then mixed.
     let mut graph: Vec<String> = Vec::new();
+    let mut aux_files: Vec<(PathBuf, String)> = Vec::new();
     let mut picture_labels: Vec<String> = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
         if !input.video {
@@ -604,8 +611,70 @@ setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
         ));
         top = format!("vtop{index}");
     }
+    // Captions: each clip that carries them gets a subtitle file built from the transcript cached
+    // beside its media, and they are burned in one after another. (Captions.swift, and
+    // docs/spec-engine.md §6.)
+    let mut caption_filters: Vec<String> = Vec::new();
+    if settings.captions {
+        let style = match &project.captions {
+            Some(track) => crate::engine::captions::CaptionStyleLike {
+                size: track.style.size,
+                y: track.style.y,
+                highlight: track.style.highlight,
+                text: format!(
+                    "#{:02X}{:02X}{:02X}",
+                    (track.style.text_color.r * 255.0) as u8,
+                    (track.style.text_color.g * 255.0) as u8,
+                    (track.style.text_color.b * 255.0) as u8
+                ),
+                highlight_colour: [
+                    (track.style.highlight_color.r * 255.0) as u8,
+                    (track.style.highlight_color.g * 255.0) as u8,
+                    (track.style.highlight_color.b * 255.0) as u8,
+                ],
+                outline: track.style.outline,
+            },
+            None => crate::engine::captions::CaptionStyleLike::default(),
+        };
+        let scale = f64::from(height) / 1080.0;
+        let mut index = 0;
+        for clip in project.clips.iter().filter(|clip| clip.captioned == Some(true)) {
+            let Some(asset) = clip.asset_id.and_then(|id| project.asset(id)) else {
+                continue;
+            };
+            let media = PathBuf::from(asset.url());
+            let Some(transcript) = crate::engine::transcribe::load_cached(&media) else {
+                continue;
+            };
+            if transcript.words.is_empty() {
+                continue;
+            }
+            let (clip_start, duration) = clip_within(clip, from, to);
+            let clip_end = clip_start + duration;
+            let ass = crate::engine::captions::to_ass_at_speed(
+                &transcript.words,
+                clip.start - from,
+                clip.end() - from,
+                clip.source_start,
+                clip.speed.max(0.01),
+                scale,
+                &style,
+            );
+            let path = settings
+                .path
+                .with_extension(format!("captions{index}.ass"));
+            caption_filters.push(crate::engine::captions::burn_filter(&path));
+            aux_files.push((path, ass));
+            index += 1;
+        }
+    }
+
     if !picture_labels.is_empty() || !layers.is_empty() {
-        graph.push(format!("[{top}]null[v]"));
+        if caption_filters.is_empty() {
+            graph.push(format!("[{top}]null[v]"));
+        } else {
+            graph.push(format!("[{top}]{}[v]", caption_filters.join(",")));
+        }
     }
 
     let mut sound_labels: Vec<String> = Vec::new();
@@ -614,10 +683,13 @@ setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
             continue;
         }
         let tempo = atempo_chain(input.speed);
+        // tempo drops about 15 ms at its tail each time it is used (SoundTouch's flush), so the
+        // chain is padded back to the exact length before it is trimmed.
         let chain = format!(
             "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-volume={:.3}dB,{tempo}atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
+volume={:.3}dB,{tempo}apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
             input.gain_db,
+            input.duration,
             input.duration
         );
         graph.push(chain);
@@ -698,6 +770,7 @@ volume={:.3}dB,{tempo}atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
         args,
         output: settings.path.clone(),
         duration: to - from,
+        aux_files,
     })
 }
 
@@ -772,6 +845,11 @@ fn parse_ebur128(text: &str) -> Option<Loudness> {
 /// ffmpeg's progress goes to stderr as `time=HH:MM:SS.xx`, which is read line by line while the
 /// process runs, so a long export can show how far along it is.
 pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportError> {
+    // Subtitle scripts have to be on disk before ffmpeg reads them.
+    for (path, contents) in &plan.aux_files {
+        std::fs::write(path, contents)
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+    }
     let mut child = Command::new(ffmpeg())
         .args(&plan.args)
         .args(["-progress", "pipe:1", "-nostats"])

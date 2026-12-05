@@ -37,6 +37,33 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
 
+    // `--transcribe <media>`: write the transcript cache beside the file, for the caption track.
+    if let Some(path) = value_of("--transcribe") {
+        let media = std::path::Path::new(&path);
+        let model = value_of("--model").unwrap_or_else(|| "base".to_owned());
+        match engine::transcribe::transcribe(media, &model) {
+            Ok(transcript) => {
+                if let Err(error) = engine::transcribe::save_cached(media, &transcript) {
+                    eprintln!("cannot cache the transcript: {error}");
+                }
+                println!(
+                    "{} words, language {}",
+                    transcript.words.len(),
+                    transcript.language
+                );
+                let preview: Vec<String> = transcript
+                    .words
+                    .iter()
+                    .take(8)
+                    .map(|word| format!("{:.2}:{}", word.start, word.text))
+                    .collect();
+                println!("{}", preview.join(" "));
+            }
+            Err(error) => eprintln!("cannot transcribe: {error}"),
+        }
+        return Ok(());
+    }
+
     // `--probe <file>`: what ffprobe makes of a media file, without opening the editor.
     if let Some(path) = value_of("--probe") {
         match engine::probe(std::path::Path::new(&path)) {
@@ -146,6 +173,9 @@ fn main() -> Result<(), cpui::Error> {
         }
         if value_of("--hevc").is_some() {
             settings.codec = engine::Codec::Hevc;
+        }
+        if value_of("--captions").is_some() {
+            settings.captions = true;
         }
         match engine::plan(&editor.project, &settings) {
             Ok(plan) => {
