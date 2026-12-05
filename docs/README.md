@@ -67,6 +67,20 @@ docs/
 | M6 | 导出层：速度、速度曲线（33 段分段常速）、转场、调色与色阶、文字/纯色层、字幕（词级高亮）、区间裁切 | **完成** |
 | M7 | MCP 服务端（**58/58 工具**）+ Magic：本地规则规划器，或 `EDITROOM_LLM_URL` 指向的模型；字幕轨与字幕样式进界面 | **完成** |
 
+## Magic 的两种走法
+
+```powershell
+# 本地规则（没有 key，不联网）
+editroom.exe --open x.room --magic "fade in, slow it down, add a title 'The Coast'" --export out.mp4
+
+# 模型规划（任何 OpenAI 兼容端点）
+$env:EDITROOM_LLM_URL='http://127.0.0.1:8791/v1/chat/completions'
+$env:EDITROOM_LLM_MODEL='mock-model'
+editroom.exe --open x.room --magic "make it snappy" --print
+```
+
+模型那条路失败（连不上、回的不是计划）会自动退回本地规则并说明原因。`scripts/mock-llm.py` 是离线替身，用来在没有 key 的机器上验证这条路。
+
 ## 现在的规模
 
 6 793 行 Rust、33 个单元测试全绿：
