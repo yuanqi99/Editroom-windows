@@ -12,6 +12,7 @@ pub mod frame;
 pub mod grade;
 pub mod peaks;
 pub mod probe;
+pub mod ramp;
 pub mod strip;
 
 pub use clock::{Clock, simple_time, timecode};

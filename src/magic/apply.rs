@@ -36,7 +36,25 @@ pub fn apply(project: &mut Project, history: &mut History, edits: &[Edit]) -> Ou
 }
 
 fn apply_one(project: &mut Project, history: &mut History, edit: &Edit) -> Result<String, String> {
-    // Each arm looks the clip up first, so a stale id reports rather than panics.
+    // A clip that is no longer in the project is reported, never silently skipped.
+    let named = match edit {
+        Edit::TrimHead { clip, .. }
+        | Edit::TrimTail { clip, .. }
+        | Edit::Move { clip, .. }
+        | Edit::Blade { clip, .. }
+        | Edit::SetSpeed { clip, .. }
+        | Edit::Gain { clip, .. }
+        | Edit::FadeIn { clip, .. }
+        | Edit::FadeOut { clip, .. }
+        | Edit::Transition { clip, .. } => Some(*clip),
+        Edit::Remove { clips } => clips.first().copied(),
+        Edit::Title { .. } => None,
+    };
+    if let Some(id) = named {
+        if project.clip(id).is_none() {
+            return Err(format!("there is no clip {id} any more"));
+        }
+    }
     match edit {
         Edit::TrimHead { clip, at } => {
             let target = *clip;

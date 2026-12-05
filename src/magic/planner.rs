@@ -285,7 +285,8 @@ fn factor_in(text: &str) -> Option<f64> {
 fn decibels_in(text: &str) -> Option<f64> {
     let lower = text.to_lowercase();
     let at = lower.find("db")?;
-    let before = &lower[..at];
+    // The number sits before the unit, possibly with a space between them.
+    let before = lower[..at].trim_end();
     let number: String = before
         .chars()
         .rev()
@@ -347,10 +348,10 @@ mod tests {
     #[test]
     fn a_fade_request_names_the_ends() {
         let project = project_with_three_shots();
-        let plan = plan("fade in over 2 seconds and fade out", &project);
-        assert!(matches!(plan.edits[0], Edit::FadeIn { seconds, .. } if (seconds - 2.0).abs() < 1e-9));
-        assert!(matches!(plan.edits[1], Edit::FadeOut { .. }));
-        assert_eq!(plan.understood.len(), 2);
+        let planned = plan("fade in over 2 seconds and fade out", &project);
+        assert!(matches!(planned.edits[0], Edit::FadeIn { seconds, .. } if (seconds - 2.0).abs() < 1e-9));
+        assert!(matches!(planned.edits[1], Edit::FadeOut { .. }));
+        assert_eq!(planned.understood.len(), 2);
     }
 
     #[test]
@@ -371,45 +372,45 @@ mod tests {
     #[test]
     fn speed_reads_as_a_factor() {
         let project = project_with_three_shots();
-        let plan = plan("speed up 2x", &project);
-        assert!(plan
+        let faster = plan("speed up 2x", &project);
+        assert!(faster
             .edits
             .iter()
-            .all(|edit| matches!(edit, Edit::SetSpeed { speed, .. } if (*speed - 2.0).abs() < 1e-9)));
-        let plan = plan("half speed, slow it down", &project);
-        assert!(plan
+            .all(|edit| matches!(edit, Edit::SetSpeed { speed, .. } if (speed - 2.0).abs() < 1e-9)));
+        let slower = plan("half speed, slow it down", &project);
+        assert!(slower
             .edits
             .iter()
-            .all(|edit| matches!(edit, Edit::SetSpeed { speed, .. } if (*speed - 0.5).abs() < 1e-9)));
+            .all(|edit| matches!(edit, Edit::SetSpeed { speed, .. } if (speed - 0.5).abs() < 1e-9)));
     }
 
     #[test]
     fn cutting_the_intro_drops_the_first_clip() {
         let project = project_with_three_shots();
-        let plan = plan("remove the intro", &project);
-        assert!(matches!(&plan.edits[0], Edit::Remove { clips } if clips.len() == 1));
+        let planned = plan("remove the intro", &project);
+        assert!(matches!(&planned.edits[0], Edit::Remove { clips } if clips.len() == 1));
     }
 
     #[test]
     fn the_first_seconds_trim_the_head() {
         let project = project_with_three_shots();
-        let plan = plan("cut the first 2.5 seconds", &project);
-        assert!(matches!(plan.edits[0], Edit::TrimHead { at, .. } if (at - 2.5).abs() < 1e-9));
+        let planned = plan("cut the first 2.5 seconds", &project);
+        assert!(matches!(planned.edits[0], Edit::TrimHead { at, .. } if (at - 2.5).abs() < 1e-9));
     }
 
     #[test]
     fn an_unreadable_part_is_reported() {
         let project = project_with_three_shots();
-        let plan = plan("@birthday-party slow motion", &project);
-        assert!(plan.ignored.iter().any(|word| word == "@birthday-party"));
+        let planned = plan("@birthday-party slow motion", &project);
+        assert!(planned.ignored.iter().any(|word| word == "@birthday-party"));
     }
 
     #[test]
     fn beats_without_markers_are_reported_not_invented() {
         let project = project_with_three_shots();
-        let plan = plan("cut to the beat", &project);
-        assert!(plan.edits.is_empty());
-        assert!(plan.ignored.iter().any(|word| word.contains("beat")));
+        let planned = plan("cut to the beat", &project);
+        assert!(planned.edits.is_empty());
+        assert!(planned.ignored.iter().any(|word| word.contains("beat")));
     }
 
     #[test]
