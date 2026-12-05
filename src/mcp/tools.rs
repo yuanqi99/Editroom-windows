@@ -1,32 +1,37 @@
 //! The tools an agent gets, and what each of them does to the cut.
 //!
-//! This is the Windows build's tool table (`docs/spec-engine.md` §8.4). The macOS app's 44 tools are
-//! all listed here: 49 names are implemented — the 44 §8 tools except nine, plus the ones this build
-//! answers under its own names (`project_info`, `list_assets`, `set_project_settings`…) — and what is
-//! left answers with a plain "not implemented in the Windows build yet" naming what covers it,
-//! never with a made-up success.
+//! This is the Windows build's tool table (`docs/spec-engine.md` §8.4). All 58 names are listed and
+//! all 58 answer: the 44 §8 tools, and the ones this build answers under its own names
+//! (`project_info`, `list_assets`, `set_project_settings`…). A tool that cannot do what it was asked
+//! says so in a sentence, never with a made-up success.
 //!
-//! What the nine that are left need is something outside the project: speech recognition, a model
-//! that watches pictures, the network, or the app's own window.
+//! Nine of them needed something outside the project — the machine's hearing, a picture of one file,
+//! the network, Magic — and have it now: `get_transcript` hears a file with `faster-whisper`,
+//! `look_at_media` decodes a frame with ffmpeg, `download_media` fetches with `curl`, `auto_edit`
+//! runs the same request reader `--magic` does. Two of them keep state that the model has nowhere to
+//! put: `note_media`'s notes live in this process for as long as it runs, and the answer says so.
 //!
 //! The tools take the same arguments the macOS ones do. Where the design left both spellings in the
 //! air, both are accepted: `gain_db` and `gainDB`, `clip_id` and `clipId`, `fade_in` and `fadeIn`.
 //! Answers are a JSON document in a `text` block, with the keys §8 lists.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use crate::engine;
+use crate::magic;
 use crate::mcp::protocol::{
     prop_boolean, prop_choice, prop_integer, prop_number, prop_string, prop_strings, CallToolResult,
     Content, Tool,
 };
 use crate::mcp::retime;
 use crate::model::{
-    edit, file, AxisMove, Clip, ClipKind, ClipTransform, ColorGrade, History, Marker, MarkerTint,
-    MediaAsset, MediaKind, Project, Rgba, Seconds, SpeedRamp, TextOutline, TextShadow, Track,
-    TrackKind, Transition, TransitionKind, Uuid, ZoomMode, ZoomMove,
+    edit, file, AxisMove, CaptionStyle, CaptionTrack, ChromaKey, Clip, ClipKind, ClipMask,
+    ClipTransform, ColorGrade, History, HueRange, HueSaturation, HueShift, LevelsAdjust, Marker,
+    MarkerTint, MediaAsset, MediaKind, Project, Rgba, Seconds, SpeedRamp, TextOutline, TextShadow,
+    Track, TrackKind, Transition, TransitionKind, Uuid, VoiceIsolation, ZoomMode, ZoomMove,
 };
 
 /// The `initialize` answer's `instructions`: what an agent needs to know before its first call.
@@ -37,14 +42,13 @@ higher tracks cover lower ones) and audio tracks are A1, A2, …. A video with s
 linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip over \
 another on the same track overwrites what's underneath, as on the timeline. Start with project_info \
 and list_assets; set_speed, set_speed_ramp, duplicate_clip, freeze_frame, reverse_clip and \
-detach_audio change how a clip plays, set_grade, set_transform, set_title_style and set_audio change \
-how it looks and sounds, and get_frame shows one frame of the cut. export writes the cut to a file \
-with ffmpeg. Every change is saved to the project file at once and can be undone with undo. Sounds \
-that go wrong come back as isError with a sentence to act on; tools that this build has not ported \
-yet say so plainly.";
-
-/// What the session says when a tool is in §8 but not in this build.
-const NOT_PORTED: &str = "not implemented in the Windows build yet";
+detach_audio change how a clip plays, set_grade, set_effects, set_transform, set_title_style and \
+set_audio change how it looks and sounds, and get_frame shows one frame of the cut. get_transcript \
+hears what is said in a file, set_captions sets the caption lane, search_media and analyze_media \
+find and measure footage in the library, look_at_media shows a frame of one file, and auto_edit \
+builds a cut from a request in words. export writes the cut to a file with ffmpeg. Every change is \
+saved to the project file at once and can be undone with undo. Sounds that go wrong come back as \
+isError with a sentence to act on.";
 
 // ---------------------------------------------------------------------------------------------
 // The session
@@ -66,6 +70,11 @@ pub struct EditorSession {
     pub clock: engine::Clock,
     /// The last export's answer, which `export_status` reports.
     pub last_export: Option<Value>,
+    /// What an agent has noticed about each file: `note_media`'s notes, by asset id, each with the
+    /// moment in the file it was about. A note is not part of the cut, so the model has nowhere to
+    /// keep it — these live in this process, and last exactly as long as it does. `list_media`
+    /// hands them back so a later call can see what an earlier one learned.
+    pub notes: HashMap<Uuid, Vec<(f64, String)>>,
 }
 
 impl EditorSession {
@@ -94,6 +103,7 @@ impl EditorSession {
                     name,
                     clock: engine::Clock::new(fps),
                     last_export: None,
+                    notes: HashMap::new(),
                 })
             }
             None => {
@@ -105,6 +115,7 @@ impl EditorSession {
                     name: "Untitled".to_owned(),
                     clock: engine::Clock::new(30.0),
                     last_export: None,
+                    notes: HashMap::new(),
                 })
             }
         }
@@ -201,6 +212,20 @@ fn run(session: &mut EditorSession, name: &str, args: &Value) -> Result<CallTool
         // Media.
         "import_media" => import_media(session, args),
         "probe_media" => probe_media(session, args),
+        "download_media" => download_media(session, args),
+
+        // The media itself: what is said in it, what it looks like, what it is, and what an agent
+        // noticed about it.
+        "get_transcript" => get_transcript(session, args),
+        "set_captions" => set_captions(session, args),
+        "search_media" => search_media(session, args),
+        "look_at_media" => look_at_media(session, args),
+        "analyze_media" => analyze_media(session, args),
+        "note_media" => note_media(session, args),
+
+        // The inspector's effects, and Magic.
+        "set_effects" => set_effects(session, args),
+        "auto_edit" => auto_edit(session, args),
 
         // Out, back, and the file.
         "export" => export(session, args),
@@ -214,29 +239,9 @@ fn run(session: &mut EditorSession, name: &str, args: &Value) -> Result<CallTool
     }
 }
 
-/// A name that is not in the table at all is a different mistake from a §8 tool this build has not
-/// ported, and says so.
+/// A name that is not in the table at all is a refusal with a sentence, not a panic.
 fn unknown_tool(name: &str) -> String {
-    if UNPORTED.iter().any(|(known, ..)| *known == name) {
-        not_ported(name)
-    } else {
-        format!("No tool called {name}.")
-    }
-}
-
-/// The sentence a §8 tool that this build has not ported answers with.
-fn not_ported(name: &str) -> String {
-    let instead = match name {
-        "analyze_media" => Some("probe_media"),
-        "look_at_media" => Some("get_frame"),
-        "download_media" => Some("import_media"),
-        "set_effects" => Some("set_grade and set_transform"),
-        _ => None,
-    };
-    match instead {
-        Some(instead) => format!("{name} is {NOT_PORTED}; use `{instead}`."),
-        None => format!("{name} is {NOT_PORTED}."),
-    }
+    format!("No tool called {name}. tools/list has every tool this build has.")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -535,6 +540,7 @@ fn clip_json(project: &Project, clip: &Clip) -> Value {
         "freeze": clip.freeze == Some(true),
         "reversed": clip.is_reversed(),
         "style": title_style_json(clip),
+        "effects": effects_json(clip),
         "transition": clip.transition_in.map(|transition| json!({
             "kind": transition.kind.label(),
             "duration": round3(transition.duration),
@@ -1877,7 +1883,16 @@ fn list_media(session: &EditorSession) -> CallToolResult {
         .map(|asset| {
             let mut row = asset_json(project, asset);
             row["folder"] = json!(folder_label(&asset.path));
-            row["notes"] = Value::Null;
+            // What an agent noticed about this file, if it said so in this session.
+            row["notes"] = match session.notes.get(&asset.id) {
+                Some(notes) => json!(
+                    notes
+                        .iter()
+                        .map(|(at, text)| json!({ "time": round3(*at), "text": text }))
+                        .collect::<Vec<Value>>()
+                ),
+                None => Value::Null,
+            };
             row["shows"] = json!([]);
             row["speech"] = Value::Null;
             row["says"] = Value::Null;
@@ -3456,15 +3471,994 @@ fn playback(session: &mut EditorSession, args: &Value) -> Result<CallToolResult,
 }
 
 // ---------------------------------------------------------------------------------------------
+// The media itself: what an asset is, what it says, what it looks like, and what was noticed
+
+/// The asset a tool was pointed at, by `asset_id` or by the clip that plays it.
+///
+/// The file is not looked at: `note_media` may be about footage on a drive that is not plugged in.
+fn asset_for(session: &EditorSession, args: &Value, tool: &str) -> Result<(Uuid, String), String> {
+    let id = if let Some(text) = text_arg(args, &["asset_id", "assetId"]) {
+        Uuid::parse(text.trim())
+            .ok_or_else(|| format!("asset_id isn't an id from this project: {text}"))?
+    } else if let Some(text) = text_arg(args, &["clip_id", "clipId"]) {
+        let clip_id = Uuid::parse(text.trim())
+            .ok_or_else(|| format!("clip_id isn't an id from this project: {text}"))?;
+        let clip = session
+            .project
+            .clip(clip_id)
+            .ok_or_else(|| format!("No clip with id {clip_id}; list_clips lists them."))?;
+        clip.asset_id.ok_or_else(|| {
+            format!("The clip {clip_id} has no file behind it, so there is nothing to {tool}.")
+        })?
+    } else {
+        return Err(format!("asset_id (or clip_id) is needed: {tool} is about one piece of media."));
+    };
+    let asset = session
+        .project
+        .asset(id)
+        .ok_or_else(|| format!("No asset with id {id}; list_assets lists them."))?;
+    Ok((id, asset.name.clone()))
+}
+
+/// The file behind that asset, and it has to be there — these tools read the file itself, not the
+/// project's idea of it.
+fn media_file(
+    session: &EditorSession,
+    args: &Value,
+    tool: &str,
+) -> Result<(Uuid, PathBuf, String), String> {
+    let (id, name) = asset_for(session, args, tool)?;
+    let Some(asset) = session.project.asset(id) else {
+        return Err(format!("No asset with id {id}; list_assets lists them."));
+    };
+    let path = PathBuf::from(asset.url());
+    if !path.is_file() {
+        return Err(format!(
+            "{} isn't where the project says: {}",
+            asset.name,
+            path.display()
+        ));
+    }
+    Ok((id, path, name))
+}
+
+/// A hex colour argument, refused by name when it is not one.
+fn colour_arg(args: &Value, names: &[&str]) -> Result<Option<Rgba>, String> {
+    match text_arg(args, names) {
+        Some(text) => colour_of(&text)
+            .ok_or_else(|| {
+                format!("{} is a hex colour like #FFFFFF, not {text}.", names[0])
+            })
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Ids a caller listed, parsed but not yet checked against the project; empty when none were given.
+fn id_list(args: &Value, names: &[&str]) -> Result<Vec<Uuid>, String> {
+    let mut ids = Vec::new();
+    for text in list_arg(args, names) {
+        let id = Uuid::parse(text.trim())
+            .ok_or_else(|| format!("{text} isn't an id from this project."))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// A moment in a file, kept inside the file: `frame_at` past the end has nothing to decode.
+fn inside(length: f64, time: f64) -> f64 {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    if length > 0.0 {
+        time.min((length - 0.001).max(0.0))
+    } else {
+        time
+    }
+}
+
+/// `get_transcript`: what is said in a file, word by word, with the time of each word in the file.
+///
+/// The transcript kept beside the footage (`<name>.mp4.transcript.json`) is used when it is there;
+/// otherwise the file is heard with `faster-whisper` and the result written into the same cache, so
+/// the next call — and the caption lane — is free. `model` is a `faster-whisper` size (`base` by
+/// default) or the path of a converted model directory.
+fn get_transcript(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let (asset_id, path, name) = media_file(session, args, "get_transcript")?;
+    let model = text_arg(args, &["model"]).unwrap_or_else(|| "base".to_owned());
+    let (transcript, source) = match engine::transcribe::load_cached(&path) {
+        Some(cached) => (cached, "cache"),
+        None => {
+            eprintln!("editroom mcp: hearing {name} with the {model} model");
+            let heard = engine::transcribe::transcribe(&path, &model)
+                .map_err(|error| format!("Couldn't hear {name}: {error}"))?;
+            // A cache that cannot be written is not a failure: the words are already in hand.
+            let _ = engine::transcribe::save_cached(&path, &heard);
+            (heard, "transcribed")
+        }
+    };
+    let words: Vec<Value> = transcript
+        .words
+        .iter()
+        .map(|word| {
+            json!({
+                "start": round3(word.start),
+                "end": round3(word.end),
+                "text": word.text,
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "asset_id": asset_id.to_string(),
+        "asset": name,
+        "language": transcript.language,
+        "words": words,
+        "count": transcript.words.len(),
+        "text": transcript.text(),
+        "source": source,
+        "cache": engine::transcribe::cache_path(&path).display().to_string(),
+    });
+    if transcript.is_empty() {
+        body["note"] = json!(format!(
+            "Nothing was heard in {name}: no speech in it, or no sound at all."
+        ));
+    }
+    Ok(CallToolResult::json(&body))
+}
+
+/// `set_captions`: the caption lane's look, and which clips are captioned at all (§8.4).
+///
+/// The lane is one track for the whole timeline — `hidden`, the type size, where it sits, the lit
+/// word — so its arguments are the whole cut's, and `clip_ids` decides which clips the lane covers.
+fn set_captions(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let remove = flag(args, &["remove"]).unwrap_or(false);
+    let hidden = flag(args, &["hidden"]);
+    let highlight = flag(args, &["highlight"]);
+    let outline = flag(args, &["outline"]);
+    let size = number(args, &["size"]).map(|value| {
+        value.clamp(*CaptionStyle::SIZE_RANGE.start(), *CaptionStyle::SIZE_RANGE.end())
+    });
+    let position = number(args, &["position", "y"]).map(|value| value.clamp(0.1, 0.95));
+    let text_colour = colour_arg(args, &["text_color", "textColor"])?;
+    let highlight_colour = colour_arg(args, &["highlight_color", "highlightColor"])?;
+    let outline_colour = colour_arg(args, &["outline_color", "outlineColor"])?;
+    let captioned = flag(args, &["captioned"]);
+    let ids = id_list(args, &["clip_ids", "clipIds", "clip_id", "clipId"])?;
+    let styled = hidden.is_some()
+        || highlight.is_some()
+        || outline.is_some()
+        || size.is_some()
+        || position.is_some()
+        || text_colour.is_some()
+        || highlight_colour.is_some()
+        || outline_colour.is_some();
+    if remove && styled {
+        return Err(
+            "remove takes the caption lane away, so a size or a colour would have nothing to apply to."
+                .to_owned(),
+        );
+    }
+    if captioned.is_some() && ids.is_empty() {
+        return Err("clip_ids is needed with captioned: which clips?".to_owned());
+    }
+    if !remove && !styled && ids.is_empty() {
+        return Err(
+            "Nothing to change: give hidden, size, position, highlight, outline, a colour, or clip_ids."
+                .to_owned(),
+        );
+    }
+    for id in &ids {
+        if session.project.clip(*id).is_none() {
+            return Err(format!("No clip with id {id}; list_clips lists them."));
+        }
+    }
+    // A project with no captioned clip has no caption lane: `Project::sanitize` clears one nobody
+    // asks for, so a style set now would be gone again the moment it was saved.
+    let any_captioned = session
+        .project
+        .clips
+        .iter()
+        .any(|clip| clip.captioned == Some(true));
+    if !remove && styled && ids.is_empty() && !any_captioned {
+        return Err(
+            "No clip is captioned yet, so the lane would be dropped as soon as it was saved: give clip_ids with the clips the captions are for, and the style goes with them."
+                .to_owned(),
+        );
+    }
+    // Naming clips without saying which way means they get captions: that is why a caller names them.
+    let wanted = captioned.unwrap_or(true);
+    change(session, |project| {
+        if remove {
+            project.captions = None;
+        } else if styled {
+            let mut track = project.captions.unwrap_or_else(CaptionTrack::default);
+            if let Some(hidden) = hidden {
+                track.hidden = hidden;
+            }
+            let style = &mut track.style;
+            if let Some(size) = size {
+                style.size = size;
+            }
+            if let Some(position) = position {
+                style.y = position;
+            }
+            if let Some(highlight) = highlight {
+                style.highlight = highlight;
+            }
+            if let Some(outline) = outline {
+                style.outline = outline;
+            }
+            if let Some(colour) = text_colour {
+                style.text_color = colour;
+            }
+            if let Some(colour) = highlight_colour {
+                style.highlight_color = colour;
+            }
+            if let Some(colour) = outline_colour {
+                style.outline_color = colour;
+            }
+            project.captions = Some(track);
+        }
+        for id in &ids {
+            if let Some(clip) = project.clip_mut(*id) {
+                clip.captioned = Some(wanted);
+            }
+        }
+    })?;
+    let lane = session.project.captions;
+    let covered: Vec<String> = session
+        .project
+        .clips
+        .iter()
+        .filter(|clip| clip.captioned == Some(true))
+        .map(|clip| clip.id.to_string())
+        .collect();
+    Ok(CallToolResult::json(&json!({
+        "captions": lane.map(|track| json!({
+            "hidden": track.hidden,
+            "size": round3(track.style.size),
+            "position": round3(track.style.y),
+            "highlight": track.style.highlight,
+            "text_color": colour_hex(track.style.text_color),
+            "highlight_color": colour_hex(track.style.highlight_color),
+            "outline": track.style.outline,
+            "outline_color": colour_hex(track.style.outline_color),
+        })),
+        "clip_ids": covered,
+        "count": covered.len(),
+        "note": if remove {
+            "The caption lane is gone; the clips named keep whatever captioned flag they were given."
+        } else {
+            "Captioned clips are the ones the lane speaks for; get_transcript has their words."
+        },
+    })))
+}
+
+/// `search_media`: what is in the library, by name, by path, or by what kind of thing it is.
+///
+/// §8.4's version searches what the footage *shows* and what is *said* in it; this build has no
+/// scene tags, and its words come from `get_transcript` one file at a time — so the library itself
+/// is what this searches, which is what an agent actually needs to find an id to work on.
+fn search_media(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let query = text_arg(args, &["query", "q", "name"])
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let kind = text_arg(args, &["kind", "type"]).map(|kind| kind.trim().to_lowercase());
+    if let Some(kind) = &kind {
+        if !matches!(kind.as_str(), "video" | "audio" | "image") {
+            return Err(format!("kind is video, audio or image, not {kind}."));
+        }
+    }
+    let limit = integer(args, &["limit"])
+        .map(|count| count.clamp(1, 500) as usize)
+        .unwrap_or(200);
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    let matches = |asset: &MediaAsset| {
+        if let Some(kind) = &kind {
+            if media_kind_name(asset.kind) != kind {
+                return false;
+            }
+        }
+        if query.is_empty() {
+            return true;
+        }
+        let hay = format!("{}\n{}", asset.name, asset.path).to_lowercase();
+        // The whole phrase where it is one, and otherwise every word of it: "demo speech" finds
+        // "demo-captions/speech.mp4" without needing the hyphen.
+        hay.contains(&query) || terms.iter().all(|term| hay.contains(term))
+    };
+    let found: Vec<Value> = session
+        .project
+        .assets
+        .iter()
+        .filter(|asset| matches(asset))
+        .take(limit)
+        .map(|asset| asset_json(&session.project, asset))
+        .collect();
+    Ok(CallToolResult::json(&json!({
+        "query": if query.is_empty() { Value::Null } else { json!(query) },
+        "kind": kind,
+        "limit": limit,
+        "count": found.len(),
+        "assets": found,
+        "library": session.project.assets.len(),
+    })))
+}
+
+/// `look_at_media`: a picture of one file at a moment in it — as many moments as `times` names —
+/// handed back as PNG image blocks, the way `get_frame` hands back a picture of the cut.
+fn look_at_media(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let (asset_id, path, name) = media_file(session, args, "look_at_media")?;
+    let length = session
+        .project
+        .asset(asset_id)
+        .map(|asset| asset.duration)
+        .unwrap_or(0.0);
+    let size = number(args, &["size"])
+        .map(|value| value.round().clamp(64.0, 2048.0) as u32)
+        .unwrap_or(720);
+    let mut times: Vec<f64> = match get(args, &["times"]) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Number(value) => value.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if times.is_empty() {
+        // `frames` spreads that many moments evenly across the file; `time` is one moment.
+        let spread = integer(args, &["frames"])
+            .map(|count| count.clamp(1, 12) as usize)
+            .unwrap_or(0);
+        times = match spread {
+            0 => vec![number(args, &["time"]).unwrap_or(0.0)],
+            1 => vec![inside(length, 0.0)],
+            count if length > 0.0 => (0..count)
+                .map(|index| length * (index as f64 + 0.5) / count as f64)
+                .collect(),
+            _ => vec![number(args, &["time"]).unwrap_or(0.0)],
+        };
+    }
+    times.truncate(12);
+    let mut rows: Vec<Value> = Vec::new();
+    let mut pictures: Vec<Content> = Vec::new();
+    for time in times {
+        let time = inside(length, time);
+        let picture = engine::frame_at(&path, time, size, size).map_err(|error| {
+            format!("Couldn't decode {name} at {:.3}s: {error}", round3(time))
+        })?;
+        if picture.is_empty() {
+            return Err(format!(
+                "The frame of {name} at {:.3}s came back empty.",
+                round3(time)
+            ));
+        }
+        let png = retime::png_bytes(picture.width, picture.height, &picture.pixels);
+        rows.push(json!({
+            "time": round3(time),
+            "width": picture.width,
+            "height": picture.height,
+            "bytes": png.len(),
+        }));
+        // The pictures follow the document in the order of its `frames`, so a client can pair them.
+        if png.len() <= 4 << 20 {
+            pictures.push(Content::Image {
+                data: retime::base64(&png),
+                mime_type: "image/png".to_owned(),
+            });
+        }
+    }
+    let mut answer = CallToolResult::json(&json!({
+        "asset_id": asset_id.to_string(),
+        "asset": name,
+        "path": path.display().to_string(),
+        "size": size,
+        "frames": rows,
+        "count": rows.len(),
+    }));
+    answer.content.extend(pictures);
+    Ok(answer)
+}
+
+/// `analyze_media`: what one file is, measured — and how much is said in it, when someone has
+/// already heard it. (§8.4's version also scores the best moments and finds a song's beat; this
+/// build measures the file and reads the transcript cache, and says nothing it has not measured.)
+fn analyze_media(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let (asset_id, path, name) = match text_arg(args, &["path"]) {
+        Some(text) => {
+            let path = PathBuf::from(text);
+            if !path.is_file() {
+                return Err(format!("{} isn't a file.", path.display()));
+            }
+            let name = engine::display_name(&path);
+            (None, path, name)
+        }
+        None => {
+            let (id, path, name) = media_file(session, args, "analyze_media")?;
+            (Some(id), path, name)
+        }
+    };
+    let info = engine::probe(&path).map_err(|error| error.to_string())?;
+    let size_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let heard = engine::transcribe::load_cached(&path);
+    let mut body = json!({
+        "asset_id": asset_id.map(|id| id.to_string()),
+        "name": if name.is_empty() { info.name.clone() } else { name },
+        "path": info.path.display().to_string(),
+        "kind": media_kind_name(info.kind),
+        "duration": round3(info.duration),
+        "width": info.width,
+        "height": info.height,
+        "fps": round3(info.fps),
+        "has_audio": info.has_audio,
+        "size_bytes": size_bytes,
+        "transcript": heard.as_ref().map(|transcript| json!({
+            "language": transcript.language,
+            "words": transcript.words.len(),
+        })),
+    });
+    if heard.is_none() && info.has_audio {
+        body["note"] = json!("Nobody has heard this file yet: get_transcript will say what is said in it.");
+    }
+    Ok(CallToolResult::json(&body))
+}
+
+/// `note_media`: what an agent noticed about a file, kept for the rest of the session.
+///
+/// A note is not part of the cut — the model has nowhere to put it, and writing one into a project
+/// file would be an edit nobody asked for — so the notes live in this process, keyed by asset, and
+/// last until the server stops. `list_media` hands them back, and the answer says where they are.
+fn note_media(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let (asset_id, name) = asset_for(session, args, "note_media")?;
+    let notes = list_arg(args, &["notes", "note", "text"]);
+    if notes.is_empty() {
+        return Err("notes is needed: what to remember about the file.".to_owned());
+    }
+    let time = number(args, &["time"]).unwrap_or(0.0).max(0.0);
+    let stored = session.notes.entry(asset_id).or_default();
+    let mut noted: Vec<Value> = Vec::new();
+    for text in notes {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        stored.push((time, text.clone()));
+        noted.push(json!({ "time": round3(time), "text": text }));
+    }
+    if noted.is_empty() {
+        return Err("notes is empty: what to remember about the file.".to_owned());
+    }
+    let all: Vec<Value> = session
+        .notes
+        .get(&asset_id)
+        .map(|stored| {
+            stored
+                .iter()
+                .map(|(at, text)| json!({ "time": round3(*at), "text": text }))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(CallToolResult::json(&json!({
+        "asset_id": asset_id.to_string(),
+        "asset": name,
+        "noted": noted,
+        "notes": all,
+        "count": all.len(),
+        "note": "Kept for this session only: a note is not part of the project, so it is not written to the .room file and a new server starts with none.",
+    })))
+}
+
+/// The names a download lands under: the stem and extension from `name` when it is given, and from
+/// the tail of the link otherwise.
+fn download_names(url: &str, name: Option<String>) -> (String, String) {
+    let tail = url
+        .split('#')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let (tail_stem, tail_ext) = split_extension(tail);
+    match name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()) {
+        Some(name) => {
+            let (stem, ext) = split_extension(&name);
+            let ext = if ext.is_empty() { tail_ext } else { ext };
+            (file_stem(&stem), ext)
+        }
+        None => (file_stem(&tail_stem), tail_ext),
+    }
+}
+
+/// A name split at its last dot, when what follows the dot reads as an extension.
+fn split_extension(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty() && (1..=5).contains(&ext.len())
+                && ext.chars().all(|character| character.is_ascii_alphanumeric()) =>
+        {
+            (stem.to_owned(), ext.to_lowercase())
+        }
+        _ => (name.to_owned(), String::new()),
+    }
+}
+
+/// A file name that cannot walk out of the folder it is written into.
+fn file_stem(name: &str) -> String {
+    let stem = sanitize_name(name);
+    let stem = stem.trim_matches('.').trim().to_owned();
+    if stem.is_empty() {
+        "download".to_owned()
+    } else {
+        stem
+    }
+}
+
+/// A path in `folder` that does not exist yet, so a download never writes over anything.
+fn unused_path(folder: &Path, stem: &str, ext: &str) -> PathBuf {
+    let named = |count: usize| {
+        let tail = if ext.is_empty() {
+            String::new()
+        } else {
+            format!(".{ext}")
+        };
+        if count == 0 {
+            format!("{stem}{tail}")
+        } else {
+            format!("{stem}-{count}{tail}")
+        }
+    };
+    let mut path = folder.join(named(0));
+    let mut count = 1;
+    while path.exists() && count < 1000 {
+        path = folder.join(named(count));
+        count += 1;
+    }
+    path
+}
+
+/// `download_media`: one file from an http(s) link, saved into the project's export folder, probed,
+/// and imported into the library.
+///
+/// The boundary is the scheme and nothing else: `http://` and `https://` are fetched, and a path on
+/// this machine is refused by name — it is already here, and `import_media` is how it comes in.
+/// `curl` is run as a child process with the link as one argument of its own, so no part of a link
+/// can become an option or a second command, and a link with a space or a control character in it
+/// is refused before anything runs.
+fn download_media(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let url = needs_text(args, &["url", "link"], "url")?.trim().to_owned();
+    let scheme = url.to_lowercase();
+    if !(scheme.starts_with("http://") || scheme.starts_with("https://")) {
+        return Err(format!(
+            "url is an http:// or https:// link, not {url}. A file that is already on this machine is imported with import_media, not downloaded."
+        ));
+    }
+    if url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(
+            "url has a space or a control character in it, and a link has neither. Pass the whole link as one string."
+                .to_owned(),
+        );
+    }
+    let (stem, ext) = download_names(&url, text_arg(args, &["name"]));
+    let folder = export_folder(&session.project, session.path.as_deref());
+    std::fs::create_dir_all(&folder)
+        .map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
+    let file = unused_path(&folder, &stem, &ext);
+    let shown = file.display().to_string();
+
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    eprintln!("editroom mcp: {program} -L -o {shown} {url}");
+    let output = std::process::Command::new(program)
+        .args(["-L", "--fail", "--silent", "--show-error", "--max-time", "600"])
+        .arg("-o")
+        .arg(&file)
+        .arg(&url)
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot run {program}: {error}. Windows 10 and later ship it as curl.exe; install curl to download."
+            )
+        })?;
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let _ = std::fs::remove_file(&file);
+        return Err(if why.is_empty() {
+            format!("{program} could not download {url}: it stopped with {}.", output.status)
+        } else {
+            format!("{program} could not download {url}: {why}")
+        });
+    }
+    let bytes = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or(0);
+    if bytes == 0 {
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("{url} answered with nothing; there is no file to import."));
+    }
+    let info = engine::probe(&file).map_err(|error| {
+        format!(
+            "Downloaded {bytes} bytes to {shown}, but ffprobe cannot read it as media: {error}. The file is there if it is what you wanted."
+        )
+    })?;
+
+    // Importing is the same step `import_media` does, so a link and a file on disk end up as the
+    // same kind of asset, with one undo step and one save.
+    let imported = import_media(session, &json!({ "paths": [shown] }))?;
+    if imported.is_error == Some(true) {
+        return Ok(imported);
+    }
+    let asset = session
+        .project
+        .assets
+        .iter()
+        .find(|asset| asset.path.eq_ignore_ascii_case(&shown))
+        .map(|asset| asset_json(&session.project, asset));
+    Ok(CallToolResult::json(&json!({
+        "asset": asset,
+        "saved_to": shown,
+        "bytes": bytes,
+        "url": url,
+        "probed": {
+            "name": info.name,
+            "kind": media_kind_name(info.kind),
+            "duration": round3(info.duration),
+            "width": info.width,
+            "height": info.height,
+            "fps": round3(info.fps),
+            "has_audio": info.has_audio,
+        },
+        "source_page": text_arg(args, &["source_page", "sourcePage"]),
+        "licence": text_arg(args, &["licence", "license"]),
+        "note": "Saved in the project's export folder, probed and imported, so it is in the library now.",
+    })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The inspector's effects, and Magic
+
+/// An effect's arguments, refused by name when they are not an object.
+fn effect_args<'a>(args: &'a Value, names: &[&str]) -> Result<Option<&'a Value>, String> {
+    match get(args, names) {
+        None => Ok(None),
+        Some(value) if value.is_object() => Ok(Some(value)),
+        Some(_) => Err(format!(
+            "{} is an object, like {{\"on\": true, \"threshold\": 40}}.",
+            names[0]
+        )),
+    }
+}
+
+/// The band a hue-and-saturation shift works on.
+fn hue_range_of(text: &str) -> Option<HueRange> {
+    match text.trim().to_lowercase().as_str() {
+        "master" | "all" => Some(HueRange::Master),
+        "red" | "reds" => Some(HueRange::Reds),
+        "yellow" | "yellows" => Some(HueRange::Yellows),
+        "green" | "greens" => Some(HueRange::Greens),
+        "cyan" | "cyans" => Some(HueRange::Cyans),
+        "blue" | "blues" => Some(HueRange::Blues),
+        "magenta" | "magentas" => Some(HueRange::Magentas),
+        _ => None,
+    }
+}
+
+/// The key a band's shift is stored under, which is the model's own name for it.
+fn hue_key(range: HueRange) -> String {
+    serde_json::to_value(range)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "master".to_owned())
+}
+
+/// The effects as an answer shows them: each one, or null when the clip has none.
+fn effects_json(clip: &Clip) -> Value {
+    let hue = clip.hue_saturation.as_ref().map(|effect| {
+        let mut bands = serde_json::Map::new();
+        for range in HueRange::ALL {
+            let shift = effect.shift(range);
+            bands.insert(
+                hue_key(range),
+                json!({
+                    "hue": round3(shift.hue),
+                    "saturation": round3(shift.saturation),
+                    "lightness": round3(shift.lightness),
+                }),
+            );
+        }
+        json!({ "on": effect.on, "shifts": Value::Object(bands) })
+    });
+    json!({
+        "hue_saturation": hue,
+        "levels": clip.levels.map(|levels| json!({
+            "on": levels.on,
+            "black": round3(levels.black),
+            "white": round3(levels.white),
+            "midtones": levels.midtones.map(round3),
+        })),
+        "mask": clip.mask.map(|mask| json!({
+            "on": mask.on,
+            "x": round3(mask.x),
+            "y": round3(mask.y),
+            "width": round3(mask.width),
+            "height": round3(mask.height),
+            "rotation": round3(mask.rotation),
+            "feather": round3(mask.feather),
+            "corners": round3(mask.corners),
+            "keep_outside": mask.keep_outside,
+            "shadow": mask.shadow.map(round3),
+        })),
+        "green_screen": clip.green_screen.map(|key| json!({
+            "on": key.on,
+            "screen": if key.blue { "blue" } else { "green" },
+            "threshold": round3(key.threshold),
+            "feather": round3(key.feather),
+        })),
+        "voice_isolation": clip.voice_isolation.map(|voice| json!({
+            "on": voice.on,
+            "amount": round3(voice.amount),
+        })),
+    })
+}
+
+/// `set_effects`: hue and saturation, levels, a mask, a chroma key, voice isolation (§8.4).
+///
+/// Every argument is a group of its own and only what the group carries changes, so a call that
+/// sets a mask leaves the grade beside it alone. `remove` inside a group takes that effect off the
+/// clip entirely. The answer says which of them the exporter actually draws, because three of them
+/// are still only stored.
+fn set_effects(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    let name = clip_name(&session.project, &clip);
+    let hue = effect_args(args, &["hue_saturation", "hueSaturation", "hue"])?;
+    let levels = effect_args(args, &["levels"])?;
+    let mask = effect_args(args, &["mask"])?;
+    let green = effect_args(args, &["green_screen", "greenScreen", "chroma_key", "chromaKey"])?;
+    let voice = effect_args(args, &["voice_isolation", "voiceIsolation"])?;
+    let visual = hue.is_some() || levels.is_some() || mask.is_some() || green.is_some();
+    if !visual && voice.is_none() {
+        return Err(
+            "Nothing to change: give clip_id and at least one of hue_saturation, levels, mask, green_screen or voice_isolation."
+                .to_owned(),
+        );
+    }
+    if visual {
+        match clip.kind {
+            ClipKind::Audio => return Err(format!("{name} is sound; it has no picture to work on.")),
+            ClipKind::Text => {
+                return Err(format!(
+                    "{name} is a title: its colour, outline and shadow are set with set_title_style."
+                ));
+            }
+            _ => {}
+        }
+    }
+    if voice.is_some() && !matches!(clip.kind, ClipKind::Audio | ClipKind::Video) {
+        return Err(format!("{name} has no sound to isolate."));
+    }
+
+    // Read every group into the value it would set before touching the project, so a bad argument
+    // leaves the clip exactly as it was.
+    let mut next_hue = clip.hue_saturation.clone();
+    if let Some(spec) = hue {
+        next_hue = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut effect = clip.hue_saturation.clone().unwrap_or_else(HueSaturation::default);
+            if let Some(on) = flag(spec, &["on"]) {
+                effect.on = on;
+            }
+            let range = match text_arg(spec, &["range", "band"]) {
+                Some(text) => hue_range_of(&text).ok_or_else(|| {
+                    format!(
+                        "range is master, reds, yellows, greens, cyans, blues or magentas, not {text}."
+                    )
+                })?,
+                None => HueRange::Master,
+            };
+            let mut shift = effect.shift(range);
+            if let Some(value) = number(spec, &["hue"]) {
+                shift.hue = value.clamp(-180.0, 180.0);
+            }
+            if let Some(value) = number(spec, &["saturation"]) {
+                shift.saturation = value.clamp(-100.0, 100.0);
+            }
+            if let Some(value) = number(spec, &["lightness"]) {
+                shift.lightness = value.clamp(-100.0, 100.0);
+            }
+            effect.shifts.insert(hue_key(range), shift);
+            Some(effect)
+        };
+    }
+
+    let mut next_levels = clip.levels;
+    if let Some(spec) = levels {
+        next_levels = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut effect = clip.levels.unwrap_or_else(LevelsAdjust::default);
+            if let Some(on) = flag(spec, &["on"]) {
+                effect.on = on;
+            }
+            if let Some(value) = number(spec, &["black"]) {
+                effect.black = value.clamp(0.0, 255.0);
+            }
+            if let Some(value) = number(spec, &["white"]) {
+                effect.white = value.clamp(0.0, 255.0);
+            }
+            if get(spec, &["midtones"]).is_some_and(Value::is_null) {
+                effect.midtones = None;
+            } else if let Some(value) = number(spec, &["midtones"]) {
+                effect.midtones = Some(value.clamp(0.01, 9.99));
+            }
+            // A levels adjustment that changes nothing is the same as none at all.
+            if effect.on && effect.is_neutral() {
+                None
+            } else {
+                Some(effect)
+            }
+        };
+    }
+
+    let mut next_mask = clip.mask;
+    if let Some(spec) = mask {
+        next_mask = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut effect = clip.mask.unwrap_or_else(ClipMask::default);
+            if let Some(on) = flag(spec, &["on"]) {
+                effect.on = on;
+            }
+            if let Some(value) = number(spec, &["x"]) {
+                effect.x = value.clamp(0.0, 1.0);
+            }
+            if let Some(value) = number(spec, &["y"]) {
+                effect.y = value.clamp(0.0, 1.0);
+            }
+            if let Some(value) = number(spec, &["width"]) {
+                effect.width = value.clamp(0.0, 1.0);
+            }
+            if let Some(value) = number(spec, &["height"]) {
+                effect.height = value.clamp(0.0, 1.0);
+            }
+            if let Some(value) = number(spec, &["rotation"]) {
+                effect.rotation = value.clamp(-180.0, 180.0);
+            }
+            if let Some(value) = number(spec, &["feather"]) {
+                effect.feather = value.clamp(0.0, 200.0);
+            }
+            if let Some(value) = number(spec, &["corners"]) {
+                effect.corners = value.clamp(0.0, 100.0);
+            }
+            if let Some(on) = flag(spec, &["keep_outside", "keepOutside"]) {
+                effect.keep_outside = on;
+            }
+            if get(spec, &["shadow"]).is_some_and(Value::is_null) {
+                effect.shadow = None;
+            } else if let Some(value) = number(spec, &["shadow"]) {
+                effect.shadow = Some(value.clamp(0.0, 200.0));
+            }
+            Some(effect)
+        };
+    }
+
+    let mut next_green = clip.green_screen;
+    if let Some(spec) = green {
+        next_green = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut effect = clip.green_screen.unwrap_or(ChromaKey {
+                on: true,
+                blue: false,
+                threshold: 40.0,
+                feather: 10.0,
+            });
+            if let Some(on) = flag(spec, &["on"]) {
+                effect.on = on;
+            }
+            if let Some(screen) = text_arg(spec, &["screen", "color", "colour"]) {
+                effect.blue = match screen.trim().to_lowercase().as_str() {
+                    "blue" => true,
+                    "green" => false,
+                    other => {
+                        return Err(format!("screen is green or blue, not {other}."));
+                    }
+                };
+            }
+            if let Some(value) = number(spec, &["threshold"]) {
+                effect.threshold = value.clamp(0.0, 100.0);
+            }
+            if let Some(value) = number(spec, &["feather"]) {
+                effect.feather = value.clamp(0.0, 100.0);
+            }
+            Some(effect)
+        };
+    }
+
+    let mut next_voice = clip.voice_isolation;
+    if let Some(spec) = voice {
+        next_voice = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut effect = clip.voice_isolation.unwrap_or(VoiceIsolation {
+                on: true,
+                amount: 100.0,
+            });
+            if let Some(on) = flag(spec, &["on"]) {
+                effect.on = on;
+            }
+            if let Some(value) = number(spec, &["amount"]) {
+                effect.amount = value.clamp(0.0, 100.0);
+            }
+            Some(effect)
+        };
+    }
+
+    let rows = change(session, |project| {
+        if let Some(clip) = project.clip_mut(id) {
+            clip.hue_saturation = next_hue;
+            clip.levels = next_levels;
+            clip.mask = next_mask;
+            clip.green_screen = next_green;
+            clip.voice_isolation = next_voice;
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({
+        "clips": rows,
+        "note": "Levels is drawn by this build's exporter; hue and saturation, the mask, the chroma key and voice isolation are stored on the clip and wait for the exporter to draw them.",
+    })))
+}
+
+/// `auto_edit`: a request in words, read into edits and played onto the timeline — the entry point
+/// that puts Magic in front of an outside AI (`docs/spec-engine.md` §7.4).
+///
+/// The request reader is the same one `--magic` uses: the Local option's rules, offline and
+/// deterministic. Each edit is applied in order through the history, so `undo` takes the whole run
+/// back, and what could not be done is answered rather than silently dropped.
+fn auto_edit(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let prompt = needs_text(args, &["prompt", "request", "text"], "prompt")?.trim().to_owned();
+    if prompt.is_empty() {
+        return Err("prompt is empty: what should the cut become?".to_owned());
+    }
+    let plan = magic::plan(&prompt, &session.project);
+    let labels: Vec<String> = plan.edits.iter().map(|edit| edit.label().to_owned()).collect();
+    let outcome = magic::apply(&mut session.project, &mut session.history, &plan.edits);
+    session.save()?;
+    let mut body = json!({
+        "prompt": prompt,
+        "plan": labels,
+        "understood": plan.understood,
+        "ignored": plan.ignored,
+        "done": outcome.done,
+        "skipped": outcome.skipped,
+        "clips": session.project.clips.len(),
+        "duration": round3(session.project.duration()),
+    });
+    if plan.edits.is_empty() {
+        body["note"] = json!(
+            "Nothing in the request named an edit this build can make, so nothing changed. Try naming what to do and what to do it to: \"trim the head 1 second\", \"fade in 0.5\", \"add a title\", \"slow it down 2\"."
+        );
+    }
+    Ok(CallToolResult::json(&body))
+}
+
+// ---------------------------------------------------------------------------------------------
 // The table
 
-/// Every tool this build lists: the ones it implements, then the §8 tools it has not ported — which
-/// are listed, and answer plainly that they are not there, rather than being invisible to an agent
-/// that goes looking for them.
+/// Every tool this build lists. All of them answer: there is nothing here that only says it is
+/// missing (`docs/spec-engine.md` §8.4's forty-four, plus the ones this build names itself).
 pub fn tool_table() -> Vec<Tool> {
-    let mut tools = implemented_tools();
-    tools.extend(unported_tools());
-    tools
+    implemented_tools()
 }
 
 fn implemented_tools() -> Vec<Tool> {
@@ -4054,42 +5048,146 @@ fn implemented_tools() -> Vec<Tool> {
             &["action"],
             false,
         ),
+
+        // The media itself. These read a file rather than the cut, so most of them do not change
+        // the project at all — `download_media` and `note_media` are the two that do.
+        Tool::new(
+            "get_transcript",
+            "Get transcript",
+            "What is said in a clip or an asset's file, word by word, each word with its time in the file. The transcript kept beside the footage is used when there is one; otherwise the file is heard with faster-whisper and the result cached beside it.",
+            json!({
+                "asset_id": prop_string("A library item's id from list_assets."),
+                "clip_id": prop_string("Or a clip's id, whose asset is the file heard."),
+                "model": prop_string("A faster-whisper size — tiny, base, small, medium, large-v3 — or a converted model folder (default base)."),
+            }),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "set_captions",
+            "Set captions",
+            "The caption lane: whether it is hidden, the type size, how far down the frame it sits, whether the word being said lights up, the colours, and which clips it speaks for. remove takes the lane away.",
+            json!({
+                "clip_ids": prop_strings("The clips the lane speaks for. They are captioned, unless captioned says otherwise."),
+                "captioned": prop_boolean("true to caption those clips, false to stop captioning them. Naming clips without this means true."),
+                "hidden": prop_boolean("Hide the captions without taking them away."),
+                "size": prop_number("Point size against a 1080-pixel frame, 28…140 (default 64)."),
+                "position": prop_number("Where the caption's middle sits, 0.1…0.95 down the frame (default 0.78)."),
+                "highlight": prop_boolean("Light the word being said."),
+                "text_color": prop_string("Hex colour of the words that are not being said, like #FFFFFF."),
+                "highlight_color": prop_string("Hex colour of the word being said."),
+                "outline": prop_boolean("A dark edge around the letters, so they read over anything."),
+                "outline_color": prop_string("Hex colour of that edge."),
+                "remove": prop_boolean("Take the caption lane away entirely."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "search_media",
+            "Search media",
+            "Finds library items by name or path, and/or by kind. Answers the matching assets with their ids, for the tools that need one.",
+            json!({
+                "query": prop_string("Words to look for in the name or the path; every one of them has to be there."),
+                "kind": prop_choice("Only this kind of media.", &["video", "audio", "image"]),
+                "limit": prop_integer("How many to answer at most (default 200)."),
+            }),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "look_at_media",
+            "Look at media",
+            "Pictures of one library file: one moment with time, several with times, or `frames` of them spread evenly across it. Each comes back as a PNG image block, with its time and size in the answer.",
+            json!({
+                "asset_id": prop_string("A library item's id from list_assets."),
+                "clip_id": prop_string("Or a clip's id, whose asset is the file shown."),
+                "time": prop_number("The moment in the file, in seconds (default 0)."),
+                "times": prop_strings("Several moments in the file, in seconds (at most 12)."),
+                "frames": prop_integer("That many moments spread across the file (at most 12), instead of time."),
+                "size": prop_integer("The longest side of each picture, 64…2048 pixels (default 720)."),
+            }),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "analyze_media",
+            "Analyze media",
+            "What one file is, measured: kind, length, size in pixels, frame rate, whether it has sound, how many bytes it takes, and how many words are in its transcript when one has been made.",
+            json!({
+                "asset_id": prop_string("A library item's id from list_assets."),
+                "clip_id": prop_string("Or a clip's id, whose asset is the file measured."),
+                "path": prop_string("Or a file on disk, whether or not it is in the library."),
+            }),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "note_media",
+            "Note what's in media",
+            "Remembers something about a file: what happens in it, what is worth cutting around. Notes are for this session only — they are not part of the project and are not written to the .room file — and list_media hands them back.",
+            json!({
+                "asset_id": prop_string("A library item's id from list_assets."),
+                "notes": prop_strings("One note, or a list of them."),
+                "time": prop_number("The moment in the file the notes are about, in seconds (default 0)."),
+            }),
+            &["asset_id", "notes"],
+            false,
+        ),
+        Tool::new(
+            "download_media",
+            "Download media",
+            "Fetches one file from an http:// or https:// link into the project's export folder with curl, probes it, and imports it into the library. A link is the only thing it takes: a file already on this machine is imported with import_media.",
+            json!({
+                "url": prop_string("An http:// or https:// link to one media file."),
+                "name": prop_string("The name to save it under (default: the name in the link)."),
+                "source_page": prop_string("The page the link came from, kept with the answer."),
+                "licence": prop_string("The licence it is used under, kept with the answer."),
+            }),
+            &["url"],
+            false,
+        ),
+        Tool::new(
+            "set_effects",
+            "Set effects",
+            "Hue and saturation, levels, a mask, a chroma key and voice isolation on one clip. Only the groups given change anything, and `remove` inside a group takes that effect off the clip.",
+            json!({
+                "clip_id": prop_string("A clip's id."),
+                "hue_saturation": json!({
+                    "type": "object",
+                    "description": "on, remove, range (master, reds, yellows, greens, cyans, blues, magentas), and hue (−180…180), saturation (−100…100), lightness (−100…100) for that band.",
+                }),
+                "levels": json!({
+                    "type": "object",
+                    "description": "on, remove, black and white (0…255), and midtones (a gamma; null clears it).",
+                }),
+                "mask": json!({
+                    "type": "object",
+                    "description": "on, remove, x, y, width and height as fractions of the frame, rotation (degrees), feather, corners (0…100), keep_outside, shadow (null clears it).",
+                }),
+                "green_screen": json!({
+                    "type": "object",
+                    "description": "on, remove, screen (green or blue), threshold and feather (0…100).",
+                }),
+                "voice_isolation": json!({
+                    "type": "object",
+                    "description": "on, remove, amount (0…100).",
+                }),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "auto_edit",
+            "Auto edit",
+            "Makes an edit from a request in words — \"trim the head 1 second\", \"fade in 0.5\", \"add a title\", \"slow it down 2\" — and answers the plan, what was understood, what was not, and each edit that landed or was skipped.",
+            json!({
+                "prompt": prop_string("What the cut should become, in words."),
+            }),
+            &["prompt"],
+            false,
+        ),
     ]
-}
-
-/// The §8 tools this build has not ported: name, title, the first sentence of the macOS
-/// description, and whether the macOS one only reads.
-///
-/// Nine are left of the forty-four, and all nine need something outside the project: speech
-/// recognition, a model that looks at pictures, the network, or the app's own window.
-const UNPORTED: [(&str, &str, &str, bool); 9] = [
-    ("analyze_media", "Analyze media", "Best moments of a shot, or the beats of a song.", true),
-    ("get_transcript", "Get transcript", "What is said in a clip, heard on the machine.", true),
-    ("look_at_media", "Look at media", "Frames from across a clip, as a contact sheet.", true),
-    ("search_media", "Search media", "Finds shots by what they show or what is said.", true),
-    ("download_media", "Download media", "Downloads one music file from a link.", false),
-    ("note_media", "Note what's in media", "Saves what an agent saw in a clip.", false),
-    ("set_captions", "Set captions", "Captions from what is said.", false),
-    ("set_effects", "Set effects", "Hue and saturation, levels, a mask, a chroma key, voice isolation.", false),
-    ("auto_edit", "Auto edit", "Builds a whole cut from the library on its own.", false),
-];
-
-/// The §8 tools this build has not ported. They are listed so an agent that looks for one is told
-/// plainly, instead of guessing why it is missing.
-fn unported_tools() -> Vec<Tool> {
-    UNPORTED
-        .iter()
-        .map(|(name, title, description, read_only)| {
-            Tool::new(
-                name,
-                title,
-                &format!("{description} {NOT_PORTED}."),
-                json!({}),
-                &[],
-                *read_only,
-            )
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -4364,16 +5462,15 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_is_not_ported_says_so_plainly() {
+    fn a_name_that_is_not_a_tool_is_a_refusal_with_a_sentence() {
         let mut session = session_with_a_shot();
-        let result = call(&mut session, "set_effects", &json!({ "clip_id": "x" }));
+        let result = call(&mut session, "no_such_tool", &json!({}));
         assert_eq!(result.is_error, Some(true));
-        assert!(result.joined_text().contains(NOT_PORTED));
-        // Where this build has the same thing under another name, the answer says which.
-        let look = call(&mut session, "look_at_media", &json!({}));
-        assert!(look.joined_text().contains("get_frame"));
-        // And an unknown name is the same refusal, not a panic.
-        assert_eq!(call(&mut session, "no_such_tool", &json!({})).is_error, Some(true));
+        assert!(result.joined_text().contains("No tool called no_such_tool"));
+        // A tool that is there, called wrongly, blames the argument rather than the name.
+        let bad = call(&mut session, "set_effects", &json!({ "clip_id": "x" }));
+        assert_eq!(bad.is_error, Some(true));
+        assert!(bad.joined_text().contains("isn't an id"), "{}", bad.joined_text());
     }
 
     #[test]
@@ -4384,14 +5481,41 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count, "a tool is listed twice");
-        // The 49 this build implements, and the 9 §8 tools it does not: 58 names in all.
+        // The 44 §8 tools and the 14 this build answers under its own names: 58 names in all, and
+        // every one of them is implemented — there is no list of tools that only say they are
+        // missing any more.
         assert_eq!(count, 58);
-        assert_eq!(count - UNPORTED.len(), 49);
+        for name in [
+            "get_transcript",
+            "set_captions",
+            "search_media",
+            "look_at_media",
+            "analyze_media",
+            "note_media",
+            "download_media",
+            "set_effects",
+            "auto_edit",
+        ] {
+            assert!(names.contains(&name), "{name} is missing from the table");
+        }
         assert!(names.contains(&"project_info"));
         assert!(names.contains(&"save_project"));
         for tool in &table {
             assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
             assert!(!tool.description.is_empty(), "{}", tool.name);
+        }
+
+        // And every one of them answers. Called with no arguments, most of them refuse — but a
+        // refusal names the argument it wanted, never the tool as missing, which is what an
+        // unimplemented one used to say.
+        let mut session = EditorSession::open(None).unwrap();
+        for tool in &table {
+            let said = call(&mut session, &tool.name, &json!({})).joined_text();
+            assert!(
+                !said.contains("No tool called"),
+                "{} is listed but does not answer: {said}",
+                tool.name
+            );
         }
     }
 
@@ -5006,5 +6130,528 @@ mod tests {
         assert!(unknown.joined_text().contains("isn't an id"));
         let nowhere = call(&mut session, "add_track", &json!({ "kind": "data" }));
         assert!(nowhere.joined_text().contains("video or audio"));
+    }
+
+    // ——— The nine that read the media itself ———
+
+    /// A folder of this test's own, so nothing it writes is left where the next run would find it.
+    fn a_folder(tag: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("editroom-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// The kind a file's extension says it is: a fixture is not probed, so nothing else would say.
+    fn kind_of(file: &Path) -> MediaKind {
+        match file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "wav" | "mp3" | "m4a" | "aac" | "flac" | "aiff" => MediaKind::Audio,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "tif" | "tiff" => MediaKind::Image,
+            _ => MediaKind::Video,
+        }
+    }
+
+    /// An asset for a file that is on disk, shelved without asking ffprobe: these tools read the
+    /// file, and a test that only reads bytes does not need ffmpeg to be installed.
+    fn shelved(session: &mut EditorSession, file: &Path) -> String {
+        let asset = MediaAsset {
+            id: Uuid::new(),
+            path: file.display().to_string(),
+            relative_path: None,
+            playable_path: None,
+            name: crate::engine::display_name(file),
+            kind: kind_of(file),
+            duration: 7.0,
+            width: 640,
+            height: 360,
+            fps: 25.0,
+            has_audio: true,
+            bookmark: None,
+        };
+        let id = asset.id.to_string();
+        session.project.assets.push(asset);
+        id
+    }
+
+    /// A red 160×90 shot, made with ffmpeg, in a folder of its own.
+    fn a_shot(folder: &Path) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let shot = folder.join("shot.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x90:d=1:r=10",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(&shot)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(made.success(), "ffmpeg did not write the shot");
+        shot
+    }
+
+    /// A server on a loopback port that answers one request with `body` and then stops. A download
+    /// test does not need the internet, only a link that is a link.
+    fn serve_once(tail: &str, body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://127.0.0.1:{port}/{tail}")
+    }
+
+    #[test]
+    fn get_transcript_answers_the_words_kept_beside_the_footage() {
+        let folder = a_folder("transcript");
+        let media = folder.join("talk.mp4");
+        std::fs::write(&media, b"not really a video").unwrap();
+        // The cache the transcriber leaves beside the media. Reading it needs no Python at all,
+        // which is what makes this test runnable on a machine with no faster-whisper.
+        std::fs::write(
+            crate::engine::transcribe::cache_path(&media),
+            r#"{"words":[{"start":0.0,"end":0.4,"text":"Hello"},{"start":0.4,"end":0.9,"text":"there"}],"language":"en"}"#,
+        )
+        .unwrap();
+        let mut session = EditorSession::open(None).unwrap();
+        let asset = shelved(&mut session, &media);
+        ok_json(
+            &mut session,
+            "add_clip",
+            json!({ "asset_id": asset.clone(), "start": 0.0, "duration": 1.0 }),
+        );
+
+        let heard = ok_json(&mut session, "get_transcript", json!({ "asset_id": asset }));
+        assert_eq!(heard["language"], "en");
+        assert_eq!(heard["count"], 2);
+        assert_eq!(heard["words"][0]["text"], "Hello");
+        assert_eq!(heard["words"][1]["start"], 0.4);
+        assert_eq!(heard["text"], "Hello there");
+        assert_eq!(heard["source"], "cache", "the cache was there, so nothing was heard again");
+        assert_eq!(heard["cache"], crate::engine::transcribe::cache_path(&media).display().to_string());
+
+        // Named by the clip that plays it, the same file answers the same words.
+        let clip = session
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.kind == ClipKind::Video)
+            .expect("the picture clip")
+            .id
+            .to_string();
+        let by_clip = ok_json(&mut session, "get_transcript", json!({ "clip_id": clip }));
+        assert_eq!(by_clip["words"], heard["words"]);
+
+        // A title has no file behind it, and an asset whose file is gone says which.
+        let title = ok_json(&mut session, "add_title", json!({ "text": "Hi" }));
+        let title = title["added"]["id"].as_str().unwrap().to_owned();
+        assert!(
+            refusal(&mut session, "get_transcript", json!({ "clip_id": title }))
+                .contains("has no file behind it")
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn set_captions_sets_the_lane_and_the_clips_it_speaks_for() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        // A style with nothing captioned would be dropped by the model the moment it was saved,
+        // so it is refused rather than pretended.
+        let said = refusal(&mut session, "set_captions", json!({ "size": 90.0 }));
+        assert!(said.contains("No clip is captioned yet"), "{said}");
+        assert!(session.project.captions.is_none());
+
+        // Naming the clip captions it, and the style goes with it in the same step.
+        let set = ok_json(
+            &mut session,
+            "set_captions",
+            json!({
+                "clip_ids": [picture.clone()],
+                "size": 90.0,
+                "position": 0.6,
+                "highlight": false,
+                "text_color": "#FF0000",
+                "outline": true,
+                "outline_color": "#0000FF",
+            }),
+        );
+        assert_eq!(set["captions"]["size"], 90.0);
+        assert_eq!(set["captions"]["position"], 0.6);
+        assert_eq!(set["captions"]["highlight"], false);
+        assert_eq!(set["captions"]["text_color"], "#FF0000");
+        assert_eq!(set["captions"]["outline_color"], "#0000FF");
+        assert_eq!(set["count"], 1);
+        assert_eq!(set["clip_ids"], json!([picture]));
+        assert_eq!(ok_json(&mut session, "project_info", json!({}))["captions"]["size"], 90.0);
+
+        // A style on its own now lands, because a clip is captioned.
+        let restyled = ok_json(&mut session, "set_captions", json!({ "size": 40.0, "hidden": true }));
+        assert_eq!(restyled["captions"]["size"], 40.0);
+        assert_eq!(restyled["captions"]["hidden"], true);
+        assert!(session.project.captions.unwrap().hidden);
+
+        // remove takes the lane away and lets the clip stop being captioned.
+        let removed = ok_json(
+            &mut session,
+            "set_captions",
+            json!({ "remove": true, "clip_ids": [picture.clone()], "captioned": false }),
+        );
+        assert_eq!(removed["captions"], Value::Null);
+        assert_eq!(removed["count"], 0);
+        assert!(session.project.captions.is_none());
+
+        // Every argument is checked, and a contradiction is a sentence.
+        assert!(refusal(&mut session, "set_captions", json!({})).contains("Nothing to change"));
+        assert!(refusal(&mut session, "set_captions", json!({ "remove": true, "size": 60.0 }))
+            .contains("caption lane away"));
+        assert!(refusal(&mut session, "set_captions", json!({ "captioned": false }))
+            .contains("clip_ids is needed"));
+        assert!(
+            refusal(&mut session, "set_captions", json!({ "clip_ids": [picture], "text_color": "red" }))
+                .contains("hex colour")
+        );
+    }
+
+    #[test]
+    fn search_media_finds_by_name_path_and_kind() {
+        let mut session = session_with_a_shot();
+        // The shot's asset is "clip", at C:/media/clip.mp4.
+        let found = ok_json(&mut session, "search_media", json!({ "query": "clip" }));
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["assets"][0]["name"], "clip");
+        assert_eq!(found["library"], 1);
+        // The path counts as well as the name, in either case.
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "query": "MEDIA" }))["count"], 1);
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "query": "nothing" }))["count"], 0);
+        // A file of another kind is found by kind, and not by the other one's words.
+        let song = shelved(&mut session, Path::new("C:/media/song.wav"));
+        assert!(session.project.assets.iter().any(|asset| asset.id.to_string() == song));
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "kind": "audio" }))["count"], 1);
+        assert_eq!(
+            ok_json(&mut session, "search_media", json!({ "query": "song", "kind": "video" }))["count"],
+            0
+        );
+        // Several words all have to be there.
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "query": "song wav" }))["count"], 1);
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "query": "song clip" }))["count"], 0);
+        // No query at all is the whole library, and limit cuts it short.
+        assert_eq!(ok_json(&mut session, "search_media", json!({}))["count"], 2);
+        assert_eq!(ok_json(&mut session, "search_media", json!({ "limit": 1 }))["count"], 1);
+        assert!(refusal(&mut session, "search_media", json!({ "kind": "text" }))
+            .contains("video, audio or image"));
+    }
+
+    #[test]
+    fn look_at_media_shows_a_picture_of_the_file_at_a_moment() {
+        if !have_ffmpeg() {
+            eprintln!("look_at_media: no ffmpeg here, so there is no frame to decode");
+            return;
+        }
+        let folder = a_folder("look");
+        let shot = a_shot(&folder);
+        let mut session = EditorSession::open(None).unwrap();
+        let asset = ok_json(&mut session, "import_media", json!({ "paths": [shot.to_string_lossy()] }));
+        let asset = asset["imported"][0]["id"].as_str().unwrap().to_owned();
+
+        let look = ok_json(
+            &mut session,
+            "look_at_media",
+            json!({ "asset_id": asset.clone(), "time": 0.4, "size": 160 }),
+        );
+        assert_eq!(look["count"], 1);
+        assert_eq!(look["frames"][0]["time"], 0.4);
+        assert_eq!(look["frames"][0]["width"], 160);
+        assert_eq!(look["frames"][0]["height"], 90);
+
+        // The picture is an image block beside the JSON, the way get_frame's is.
+        let result = rpc(&mut session, "look_at_media", json!({ "asset_id": asset.clone(), "time": 0.4 }));
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+
+        // Several moments in one answer, in order, and kept inside a one-second file.
+        let many = ok_json(
+            &mut session,
+            "look_at_media",
+            json!({ "asset_id": asset, "frames": 3, "size": 64 }),
+        );
+        assert_eq!(many["count"], 3);
+        let times: Vec<f64> = many["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["time"].as_f64().unwrap())
+            .collect();
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "{times:?}");
+        assert!(times[2] < 1.0, "{times:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn analyze_media_measures_one_file() {
+        let mut session = session_with_a_shot();
+        // The fixture's file is not on disk, and that is worth a sentence of its own.
+        let missing = session.project.assets[0].id.to_string();
+        assert!(refusal(&mut session, "analyze_media", json!({ "asset_id": missing }))
+            .contains("isn't where the project says"));
+        assert!(refusal(&mut session, "analyze_media", json!({ "path": "C:/nowhere/none.mp4" }))
+            .contains("isn't a file"));
+        if !have_ffmpeg() {
+            eprintln!("analyze_media: no ffmpeg here, so there is nothing to measure");
+            return;
+        }
+        let folder = a_folder("analyze");
+        let shot = a_shot(&folder);
+        let imported = ok_json(&mut session, "import_media", json!({ "paths": [shot.to_string_lossy()] }));
+        let asset = imported["imported"][0]["id"].as_str().unwrap().to_owned();
+
+        let measured = ok_json(&mut session, "analyze_media", json!({ "asset_id": asset.clone() }));
+        assert_eq!(measured["kind"], "video");
+        assert_eq!(measured["width"], 160);
+        assert_eq!(measured["height"], 90);
+        assert!(measured["duration"].as_f64().unwrap() > 0.5);
+        assert!(measured["size_bytes"].as_u64().unwrap() > 0);
+        // Nobody has heard it, so there is no word count to give.
+        assert_eq!(measured["transcript"], Value::Null);
+
+        // The same file by path, whether or not it is in the library.
+        let by_path = ok_json(&mut session, "analyze_media", json!({ "path": shot.to_string_lossy() }));
+        assert_eq!(by_path["kind"], "video");
+        assert_eq!(by_path["size_bytes"], measured["size_bytes"]);
+        assert_eq!(by_path["asset_id"], Value::Null);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn note_media_keeps_what_an_agent_saw_for_the_session() {
+        let mut session = session_with_a_shot();
+        let asset = session.project.assets[0].id.to_string();
+        let noted = ok_json(
+            &mut session,
+            "note_media",
+            json!({
+                "asset_id": asset.clone(),
+                "notes": ["a door slams at 2s", "the light changes at 5s"],
+                "time": 2.0,
+            }),
+        );
+        assert_eq!(noted["count"], 2);
+        assert_eq!(noted["noted"][0]["time"], 2.0);
+        assert_eq!(noted["notes"][1]["text"], "the light changes at 5s");
+        // The answer has to say where the note went, or an agent thinks it saved it.
+        assert!(noted["note"].as_str().unwrap().contains("session only"));
+
+        // A second call adds to the first, and list_media hands the notes back.
+        ok_json(
+            &mut session,
+            "note_media",
+            json!({ "asset_id": asset.clone(), "notes": "the same door again" }),
+        );
+        let listed = ok_json(&mut session, "list_media", json!({}));
+        assert_eq!(listed["assets"][0]["notes"].as_array().unwrap().len(), 3);
+        assert_eq!(listed["assets"][0]["notes"][2]["time"], 0.0);
+        // A note is not part of the cut: nothing was written and nothing was changed.
+        assert!(session.path.is_none());
+        assert!(session.project.captions.is_none());
+
+        assert!(refusal(&mut session, "note_media", json!({ "asset_id": asset.clone() }))
+            .contains("notes is needed"));
+        assert!(refusal(
+            &mut session,
+            "note_media",
+            json!({ "asset_id": "6F1D8C64-0000-4000-8000-000000000001", "notes": "x" })
+        )
+        .contains("No asset with id"));
+    }
+
+    #[test]
+    fn download_media_takes_a_link_and_refuses_a_path() {
+        let folder = a_folder("download");
+        let mut session = session_with_a_shot();
+
+        // A file that is already here is not a download: it is an import.
+        for refused in ["file:///C:/media/clip.mp4", "C:\\media\\clip.mp4", "ftp://x/y.mp3"] {
+            let said = refusal(&mut session, "download_media", json!({ "url": refused }));
+            assert!(said.contains("http:// or https://"), "{refused}: {said}");
+        }
+        assert!(refusal(&mut session, "download_media", json!({})).contains("url is needed"));
+        // A link with a space in it is refused before any program is started.
+        assert!(
+            refusal(&mut session, "download_media", json!({ "url": "http://127.0.0.1/a b.mp3" }))
+                .contains("space")
+        );
+
+        // A real fetch from a server on this machine. The bytes are not media, so the answer says
+        // the file arrived and ffprobe could not read it — which is the honest answer.
+        session.project.export_dir = Some(folder.to_string_lossy().into_owned());
+        let url = serve_once("song.mp3", b"not media at all".to_vec());
+        let result = call(&mut session, "download_media", &json!({ "url": url }));
+        assert_eq!(result.is_error, Some(true), "{}", result.joined_text());
+        let said = result.joined_text();
+        assert!(said.contains("ffprobe cannot read it as media"), "{said}");
+        let landed = folder.join("song.mp3");
+        assert!(landed.is_file(), "the file landed where the answer says: {said}");
+        assert_eq!(std::fs::read(&landed).unwrap(), b"not media at all");
+        // Nothing was added to the library, because nothing readable came down.
+        assert_eq!(session.project.assets.len(), 1);
+
+        if !have_ffmpeg() {
+            eprintln!("download_media: no ffmpeg here, so nothing can be probed and imported");
+            let _ = std::fs::remove_dir_all(&folder);
+            return;
+        }
+        // The same way round with real media: fetched, probed, and in the library.
+        let shot = a_shot(&folder);
+        let bytes = std::fs::read(&shot).unwrap();
+        let _ = std::fs::remove_file(&shot);
+        let url = serve_once("shot.mp4", bytes);
+        let fetched = ok_json(
+            &mut session,
+            "download_media",
+            json!({ "url": url, "name": "coast", "licence": "CC0" }),
+        );
+        assert_eq!(fetched["probed"]["kind"], "video");
+        assert_eq!(fetched["licence"], "CC0");
+        assert_eq!(fetched["bytes"].as_u64().unwrap() > 0, true);
+        assert_eq!(fetched["asset"]["name"], "coast");
+        let saved = fetched["saved_to"].as_str().unwrap().to_owned();
+        assert!(Path::new(&saved).is_file(), "{saved}");
+        assert_eq!(session.project.assets.len(), 2);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn set_effects_sets_only_the_groups_it_is_given() {
+        let mut session = session_with_a_shot();
+        let (picture, sound) = picture_and_sound(&session);
+        let set = ok_json(
+            &mut session,
+            "set_effects",
+            json!({
+                "clip_id": picture.clone(),
+                "mask": { "x": 0.25, "width": 0.5, "corners": 40.0 },
+                "green_screen": { "screen": "blue", "threshold": 60.0 },
+            }),
+        );
+        let effects = &set["clips"][0]["effects"];
+        assert_eq!(effects["mask"]["x"], 0.25);
+        assert_eq!(effects["mask"]["width"], 0.5);
+        assert_eq!(effects["mask"]["corners"], 40.0);
+        assert_eq!(effects["mask"]["on"], true, "a mask made now starts on");
+        assert_eq!(effects["green_screen"]["screen"], "blue");
+        assert_eq!(effects["green_screen"]["threshold"], 60.0);
+        assert_eq!(effects["green_screen"]["feather"], 10.0);
+        // The groups nobody named are still nobody's.
+        assert_eq!(effects["levels"], Value::Null);
+        assert_eq!(effects["hue_saturation"], Value::Null);
+        assert_eq!(effects["voice_isolation"], Value::Null);
+
+        // A second call changes its own group and leaves the others exactly as they were.
+        let hue = ok_json(
+            &mut session,
+            "set_effects",
+            json!({
+                "clip_id": picture.clone(),
+                "hue_saturation": { "range": "reds", "saturation": 40.0, "hue": -20.0 },
+            }),
+        );
+        let shifts = &hue["clips"][0]["effects"]["hue_saturation"]["shifts"];
+        assert_eq!(shifts["reds"]["saturation"], 40.0);
+        assert_eq!(shifts["reds"]["hue"], -20.0);
+        assert_eq!(hue["clips"][0]["effects"]["mask"]["x"], 0.25);
+        assert_eq!(hue["clips"][0]["effects"]["green_screen"]["on"], true);
+
+        // Levels is the one the exporter draws.
+        let levels = ok_json(
+            &mut session,
+            "set_effects",
+            json!({ "clip_id": picture.clone(), "levels": { "black": 16.0, "white": 235.0 } }),
+        );
+        assert_eq!(levels["clips"][0]["effects"]["levels"]["black"], 16.0);
+        assert!(levels["note"].as_str().unwrap().contains("Levels is drawn"));
+
+        // remove takes one effect off and leaves its neighbours alone.
+        let off = ok_json(
+            &mut session,
+            "set_effects",
+            json!({ "clip_id": picture.clone(), "mask": { "remove": true } }),
+        );
+        assert_eq!(off["clips"][0]["effects"]["mask"], Value::Null);
+        assert_eq!(off["clips"][0]["effects"]["green_screen"]["on"], true);
+
+        // The effects are part of what a clip is, so list_clips shows them too.
+        let listed = ok_json(&mut session, "list_clips", json!({}));
+        let row = listed["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(picture))
+            .expect("the picture clip");
+        assert_eq!(row["effects"]["levels"]["black"], 16.0);
+
+        // Sound has no picture to work on, and every argument is checked.
+        assert!(refusal(&mut session, "set_effects", json!({ "clip_id": sound.clone(), "mask": {} }))
+            .contains("is sound"));
+        assert!(refusal(&mut session, "set_effects", json!({ "clip_id": picture.clone() }))
+            .contains("Nothing to change"));
+        assert!(refusal(
+            &mut session,
+            "set_effects",
+            json!({ "clip_id": picture.clone(), "hue_saturation": { "range": "purple" } })
+        )
+        .contains("master, reds"));
+        assert!(refusal(
+            &mut session,
+            "set_effects",
+            json!({ "clip_id": picture, "green_screen": { "screen": "magenta" } })
+        )
+        .contains("green or blue"));
+    }
+
+    #[test]
+    fn auto_edit_turns_a_request_into_edits() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        let made = ok_json(&mut session, "auto_edit", json!({ "prompt": "fade in 0.5" }));
+        assert_eq!(made["plan"], json!(["Fade in"]));
+        assert_eq!(made["done"].as_array().unwrap().len(), 1);
+        assert_eq!(made["skipped"], json!([]));
+        assert!(made["understood"].as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .unwrap()
+            .contains("fade in")));
+        let clip = session.project.clip(Uuid::parse(&picture).unwrap()).unwrap();
+        assert!((clip.fade_in - 0.5).abs() < 1e-9, "fade_in is {}", clip.fade_in);
+
+        // A title lands on its own track, and the run is undoable like any other edit.
+        let titled = ok_json(&mut session, "auto_edit", json!({ "prompt": "add a title saying \"The Coast\"" }));
+        assert_eq!(titled["plan"], json!(["Add a title"]));
+        assert_eq!(titled["done"].as_array().unwrap().len(), 1);
+        assert!(session.project.clips.iter().any(|clip| clip.text.string == "The Coast"));
+        assert_eq!(call(&mut session, "undo", &json!({})).is_error, None);
+        assert!(!session.project.clips.iter().any(|clip| clip.text.string == "The Coast"));
+
+        // A request that names nothing this build can do changes nothing, and says why.
+        let nothing = ok_json(&mut session, "auto_edit", json!({ "prompt": "make it pop" }));
+        assert_eq!(nothing["plan"], json!([]));
+        assert_eq!(nothing["done"], json!([]));
+        assert!(nothing["note"].as_str().unwrap().contains("Nothing in the request"));
+        assert!(refusal(&mut session, "auto_edit", json!({})).contains("prompt is needed"));
+        assert!(refusal(&mut session, "auto_edit", json!({ "prompt": "  " })).contains("prompt is empty"));
     }
 }

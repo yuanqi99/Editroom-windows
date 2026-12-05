@@ -303,9 +303,8 @@ pub fn prop_choice(description: &str, options: &[&str]) -> Value {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
     Text { text: String },
-    /// The macOS tools that hand back a picture use this block; nothing in this build does yet,
-    /// but a client that gets one should be able to read it, so the shape is here.
-    #[allow(dead_code)]
+    /// A picture: `get_frame` and `look_at_media` answer with one beside their JSON, so a client
+    /// that can show an image does not have to open a file. (`MCPTools.swift:239-267`.)
     Image {
         data: String,
         #[serde(rename = "mimeType")]
