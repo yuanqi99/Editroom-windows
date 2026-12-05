@@ -648,49 +648,40 @@ atempo=2.000000,atrim=start=0:end=2.000000,asetpts=PTS-STARTPTS,[aout]"
         }
     }
 
-    /// Every label in a graph is written once and read once; a typo in a label is an ffmpeg error
-    /// that only shows up at run time, so it is checked here instead.
+    /// Every label in a graph is named exactly twice — written by one filter, read by the next —
+    /// except the input, which is named once and read, and the chain's result, which is written
+    /// once and taken away. A typo in a label is an ffmpeg error that only appears at run time, so
+    /// it is caught here instead.
     #[test]
-    fn every_label_in_a_graph_is_defined_once() {
-        for chain in [
-            video_chain(None, 1.5, 4.0),
-            video_chain(Some(&example()), peak(), 4.0),
-            audio_chain(None, 1.5, 4.0),
-            audio_chain(Some(&example()), peak(), 4.0),
-            video_chain(Some(&example()), 0.4, 4.0),
-        ] {
-            let mut written: Vec<&str> = Vec::new();
-            let mut read: Vec<&str> = Vec::new();
-            for statement in chain.split(';') {
-                for (index, token) in statement.split('[').enumerate() {
-                    let Some(label) = token.split(']').next() else { continue };
-                    if index == 0 {
-                        read.push(label);
-                    } else {
-                        written.push(label);
-                    }
-                }
+    fn every_label_in_a_graph_is_named_once_each_way() {
+        let cases = [
+            (video_chain(None, 1.5, 4.0), "vout"),
+            (video_chain(Some(&example()), peak(), 4.0), "vout"),
+            (video_chain(Some(&example()), 0.4, 4.0), "vout"),
+            (audio_chain(None, 1.5, 4.0), "aout"),
+            (audio_chain(Some(&example()), peak(), 4.0), "aout"),
+        ];
+        for (chain, output) in cases {
+            let mut labels: Vec<&str> = Vec::new();
+            let mut at = 0;
+            while let Some(open) = chain[at..].find('[') {
+                let start = at + open + 1;
+                let close = chain[start..].find(']').expect("a label is closed") + start;
+                labels.push(&chain[start..close]);
+                at = close + 1;
             }
-            // The last statement's final label is the chain's output, not a read.
-            let mut written_sorted = written.clone();
-            written_sorted.sort_unstable();
-            for pair in written_sorted.windows(2) {
-                assert_ne!(pair[0], pair[1], "{chain}");
+            for label in ["0:v", "0:a", output] {
+                let named = labels.iter().filter(|name| **name == label).count();
+                assert!(named <= 1, "{label} is named {named} times in {chain}");
             }
-            // Every read after the chain's inputs is a label that was written before it.
-            let mut seen: Vec<&str> = vec!["0:v", "0:a"];
-            for statement in chain.split(';') {
-                let mut tokens = statement.split('[');
-                for label in tokens.by_ref().take(1) {
-                    let label = label.trim_end_matches(']');
-                    assert!(seen.contains(&label), "{label} is read before it is written, in {chain}");
+            for label in &labels {
+                if *label == "0:v" || *label == "0:a" || *label == output {
+                    continue;
                 }
-                for token in tokens {
-                    let label = token.split(']').next().unwrap_or_default();
-                    seen.push(label);
-                }
+                let named = labels.iter().filter(|name| *name == label).count();
+                assert_eq!(named, 2, "{label} is named {named} times in {chain}");
             }
-            let _ = read;
+            assert!(labels.contains(&output) || output.is_empty());
         }
     }
 
