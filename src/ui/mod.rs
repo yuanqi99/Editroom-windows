@@ -1,6 +1,7 @@
 //! The editor's panels. Each is a canvas that paints one region of the window, so that every pixel
 //! matches Editroom's own drawing.
 
+pub mod hit;
 pub mod icons;
 pub mod inspector;
 pub mod library;

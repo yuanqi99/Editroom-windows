@@ -70,6 +70,8 @@ pub struct EditroomApp {
     preview_from: Option<(Uuid, i64)>,
     /// Bumped whenever the viewer's picture changes, so the area is redrawn only then.
     pub frame_revision: u64,
+    /// The timeline gesture in progress: a click, a drag, a trim, the playhead, a marquee.
+    gesture: crate::ui::hit::Gesture,
 }
 
 impl Default for EditroomApp {
@@ -106,6 +108,7 @@ impl EditroomApp {
             preview_frame: None,
             preview_from: None,
             frame_revision: 0,
+            gesture: crate::ui::hit::Gesture::new(),
         }
     }
 
@@ -319,6 +322,34 @@ impl App for EditroomApp {
         let title = self.project_title();
         let state = if self.dirty { Some("Edited") } else { None };
         self.ensure_frame(time);
+
+        // The timeline's pointer handling: press, drag, release. The gesture decides what a click
+        // means (select, playhead, trim, marquee) and reports only what changed.
+        {
+            let geometry = self.timeline_geometry(win_w, window_h);
+            let pps = geometry.pps;
+            let pointer = ui.pointer();
+            let (pressed, released, down) = (
+                ui.input().pressed,
+                ui.input().released,
+                ui.input().down,
+            );
+            if let Some(point) = pointer {
+                if pressed && !self.gesture.is_active() {
+                    self.gesture.set_geometry(&geometry);
+                    let hit = crate::ui::hit::hit_test(&self.project, &geometry, point);
+                    let step = self.gesture.press(&self.project, &hit, point, pps);
+                    self.apply_step(step, pps);
+                } else if self.gesture.is_active() && down {
+                    let step = self.gesture.drag(point, pps);
+                    self.apply_step(step, pps);
+                }
+            }
+            if released && self.gesture.is_active() {
+                let step = self.gesture.release();
+                self.apply_step(step, pps);
+            }
+        }
 
         ui.column().w_fill().h_fill().gap(0).bg(p.bg_c()).children(|ui| {
             // The title bar drags the window, being drawn rather than given by the system.
@@ -625,6 +656,48 @@ impl EditroomApp {
                 }
             }
         }
+    }
+
+    /// Runs one event of a timeline gesture: the click's selection, the playhead's new place, a
+    /// trim, or clips moved on release. Each change to the project is one undoable step.
+    fn apply_step(&mut self, step: crate::ui::hit::GestureStep, pps: f32) {
+        if step.is_empty() {
+            return;
+        }
+        if let Some(selection) = step.select {
+            self.media_selection = selection
+                .first()
+                .and_then(|id| self.project.clip(*id))
+                .and_then(|clip| clip.asset_id);
+            self.selection = selection;
+        }
+        if let Some(time) = step.seek {
+            self.clock.seek(time.clamp(0.0, self.project.duration().max(0.0)));
+        }
+        if let Some((ids, delta)) = step.move_by {
+            let points = crate::ui::hit::snap_points(&self.project, self.clock.time(), &ids);
+            self.history.mutate(&mut self.project, |project| {
+                crate::ui::hit::apply_move_snapped(project, &ids, delta, &points, pps);
+            });
+            self.dirty = true;
+        }
+        if let Some((id, start, duration)) = step.trim {
+            let points = crate::ui::hit::snap_points(&self.project, self.clock.time(), &[id]);
+            self.history.mutate(&mut self.project, |project| {
+                crate::ui::hit::apply_trim_snapped(project, id, start, duration, &points, pps);
+            });
+            self.dirty = true;
+        }
+    }
+
+    /// The timeline's geometry this frame: where the lanes start, how many pixels a second takes,
+    /// and where each track's row sits in the window.
+    fn timeline_geometry(&self, window_w: f32, window_h: f32) -> crate::ui::hit::TimelineGeometry {
+        let lane_x = timeline::HEADER_WIDTH;
+        let lane_w = (window_w - lane_x).max(1.0);
+        let pps = lane_w / self.seconds_visible.max(0.001);
+        let top = window_h - self.timeline_height_for(window_h) + timeline::TOOLBAR + timeline::RULER;
+        crate::ui::hit::TimelineGeometry::from_project(&self.project, pps, top)
     }
 
     /// The text of the highest title playing at `time`, which the viewer draws over the picture.

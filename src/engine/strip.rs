@@ -1,10 +1,11 @@
 //! Filmstrips and thumbnails: the small pictures a clip and a media row show, decoded once and kept.
 //!
 //! The media panel and the timeline both ask for a lot of tiny pictures of the same few files, a
-//! few dozen of them per redraw. One `frame_at` costs a whole ffmpeg process, which is far too much
-//! to pay every frame of the interface, so the pixels are kept here and handed back: a `Bitmap`
-//! clone shares its buffer through `cpui`'s `Arc`, so a cache hit is a pointer bump rather than a
-//! decode.
+//! few dozen of them per redraw. One `frame_at` costs two processes — an ffprobe for the file's size
+//! and an ffmpeg for the pixels — which measured at ~200 ms a cell on this machine, and is far too
+//! much to pay every frame of the interface. So the pixels are kept here and handed back: a
+//! `Bitmap` clone shares its buffer through `cpui`'s `Arc`, so a cache hit is a pointer bump and a
+//! strip of three costs microseconds instead of most of a second.
 //!
 //! The shape follows `docs/spec-engine.md` §5. The timeline's strip is keyed by the moments it
 //! covers, the way `ThumbKey(asset, ms)` is (`MediaStore.swift:291`), and the media panel's poster
@@ -229,7 +230,9 @@ pub fn strip_frames(duration: Seconds) -> usize {
 /// The moment the media panel's poster is taken from: a tenth of the way in, or one second, which
 /// ever comes first (`docs/spec-engine.md` §5, `MediaStore.swift:393-408`).
 fn poster_time(asset: &MediaAsset) -> Seconds {
-    (sane(asset.duration) * 0.1).min(1.0).max(0.0)
+    // Divided rather than multiplied by 0.1, so three seconds gives exactly 0.3 and not the
+    // 0.30000000000000004 that the nearest double for a tenth makes of it.
+    (sane(asset.duration) / 10.0).min(1.0).max(0.0)
 }
 
 /// The key the media panel's picture is filed under.
@@ -552,13 +555,20 @@ mod tests {
 
         let started = std::time::Instant::now();
         let cells = cache.strip(&asset, 0.0, asset.duration, 3, 72, 40);
-        println!("strip: 3 cells of {} s in {:.1} ms", asset.duration, started.elapsed().as_secs_f64() * 1000.0);
+        let cold = started.elapsed();
         assert_eq!(cells.len(), 3);
         assert!(cells.iter().all(|cell| cell.is_some()), "a whole range has no holes");
         assert_eq!(cache.pictures(), pictures + 3);
-        // The same range again is a hit: same pixels, and no second entry.
+        // The same range again is a hit: same pixels, no second entry, and no second ffmpeg.
+        let started = std::time::Instant::now();
         let again = cache.strip(&asset, 0.0, asset.duration, 3, 72, 40);
+        let hit = started.elapsed();
         assert_eq!(again, cells);
         assert_eq!(cache.pictures(), pictures + 3);
+        println!(
+            "strip of 3 cells, {:.0} ms cold and {:.3} ms from the cache",
+            cold.as_secs_f64() * 1000.0,
+            hit.as_secs_f64() * 1000.0
+        );
     }
 }

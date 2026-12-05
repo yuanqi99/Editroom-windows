@@ -20,7 +20,11 @@
 //! Times are seconds throughout, x is pixels from the left edge of the panel, and `pps` is pixels
 //! per second, the way the lanes are scaled.
 
-use crate::model::clip::{Clip, ClipKind};
+// The panel does not call into this yet — `app.rs` is still drawing from its own sample state — so
+// every item below is unused in the binary. The tests at the bottom use all of it.
+#![allow(dead_code)]
+
+use crate::model::clip::Clip;
 use crate::model::id::Uuid;
 use crate::model::project::Project;
 use crate::ui::timeline::{DIVIDER, GAP, HEADER_WIDTH, ROW_HEIGHT, RULER, TOOLBAR, ZONE};
@@ -827,7 +831,8 @@ mod tests {
         match body {
             Hit::ClipBody { clip, at } => {
                 assert_eq!(clip, first);
-                assert!(close(at, 1.74));
+                // 350 px is 1.74 s, give or take the f32 the panel works in.
+                assert!((at - 1.74).abs() < 1e-4);
             }
             other => panic!("expected the body, got {other:?}"),
         }
@@ -907,7 +912,7 @@ mod tests {
         assert_eq!(gesture.kind(), GestureKind::Playhead);
         // 1.4 s, on a 30 fps grid.
         let seek = step.seek.expect("a seek");
-        assert!(close(seek, (1.4 * 30.0).round() / 30.0));
+        assert!(close(seek, (1.4_f64 * 30.0).round() / 30.0));
         let moved = gesture.drag((geometry.x_of(2.0), press.1), PPS);
         assert!(close(moved.seek.expect("a seek"), 2.0));
         // Release commits nothing: the playhead has already been following.
@@ -948,7 +953,6 @@ mod tests {
         let loose_second = ids(&loose, loose_track)[1];
         apply_move(&mut loose, &[loose_second], -1.9);
         assert!(close(loose.clip(loose_second).unwrap().start, 4.1));
-        let _ = v1;
     }
 
     #[test]
@@ -967,7 +971,6 @@ mod tests {
         apply_trim(&mut project, first, 0.0, -2.0);
         assert!(close(project.clip(first).unwrap().duration, frame));
         assert!(close(project.clip(first).unwrap().start, 0.0));
-        let _ = v1;
     }
 
     #[test]
@@ -1003,20 +1006,21 @@ mod tests {
         let geometry = geometry(&project);
         let (v1_y, a1_y) = (row_y(&geometry, v1), row_y(&geometry, a1));
         let clips = ids(&project, v1);
-        // The audio track is empty, so pressing there starts the band.
-        let empty = hit_test(&project, &geometry, (676.0, a1_y));
+        // The audio track is empty, so pressing at its start begins the band there.
+        let start = (geometry.x_of(0.0), a1_y);
+        let empty = hit_test(&project, &geometry, start);
         assert!(matches!(empty, Hit::Empty { track, .. } if track == a1));
         let mut gesture = Gesture::new().with_geometry(&geometry);
-        gesture.press(&project, &empty, (676.0, a1_y), PPS);
+        gesture.press(&project, &empty, start, PPS);
         // A band along the empty audio row takes nothing, however wide it is.
         let step = gesture.drag((geometry.x_of(10.0), a1_y), PPS);
         assert_eq!(step.select, Some(Vec::new()));
-        // Pulled up over the video row, it takes the clip it covers there.
+        // Pulled up over the video row, it takes the clips it covers there.
         let step = gesture.drag((geometry.x_of(10.0), v1_y), PPS);
-        assert_eq!(step.select, Some(vec![clips[1]]));
-        // Widened to the left, it takes both.
-        let step = gesture.drag((geometry.x_of(-1.0), v1_y), PPS);
         assert_eq!(step.select, Some(clips.clone()));
+        // Narrowed to the first clip's end, it drops the second one again.
+        let step = gesture.drag((geometry.x_of(4.5), v1_y), PPS);
+        assert_eq!(step.select, Some(vec![clips[0]]));
         assert!(gesture.release().select.is_none());
     }
 }

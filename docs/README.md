@@ -11,11 +11,16 @@ $env:CARGO_TARGET_DIR='D:\剪辑软件\_build\target'
 $env:CARGO_NET_OFFLINE='true'   # 依赖已在本地 registry 缓存里
 Set-Location D:\剪辑软件\editroom-cpui
 cargo build
-.\..\_build\target\debug\editroom.exe            # 打开窗口
-.\..\_build\target\debug\editroom.exe --shot D:\剪辑软件\_build\out.png   # 离屏渲染一帧，1480×900 @2×
+
+.\..\_build\target\debug\editroom.exe                    # 打开窗口（设计稿的示例剪辑）
+.\..\_build\target\debug\editroom.exe --open x.room       # 打开真实工程
+.\..\_build\target\debug\editroom.exe --open x.room --at 1.5 --shot out.png   # 在 1.5 秒处离屏出图
+.\..\_build\target\debug\editroom.exe --probe clip.mp4    # 只看 ffprobe 报什么
 ```
 
 `--shot` 把界面直接画进内存再交给 ffmpeg 存 PNG，不需要窗口、不需要桌面会话，是**验收外观的主手段**：每次改动后渲染一张，和 `../Editroom/design/redesign-mock.png` 对照。
+
+`--open` 打开 `.room`（Editroom 的工程文件），`--at` 定播放头位置。预览画面是真帧：ffmpeg 在播放头处取一帧 RGBA，经 `custom_area` + `Frame::pixels_scaled` 直接写进窗口像素。
 
 > 沙箱里 cargo 不能用 schannel 取包（`SEC_E_NO_CREDENTIALS`）。加依赖时用完全权限跑一次 `cargo fetch`，之后离线编译即可。
 
@@ -49,8 +54,8 @@ docs/
 | M0 | 工程骨架、4 套主题 1:1、五区布局、自绘图标族、离屏渲染验收管线 | **完成** |
 | M1 | 每个面板按设计稿精修（尺寸/字号/间距/状态）、自绘窗口按钮、分栏拖拽、V2 标题轨 | **完成** |
 | M2 | 数据模型：Project/Clip/Track/Marker/Caption/SpeedRamp/ColorGrade，`.room` JSON 读写，快照撤销栈，编辑操作（切割/删除/波纹/闭合/覆盖） | **完成** |
-| M3 | FFmpeg 探测与取帧、波形峰值、播放时钟（`docs/spec-engine.md` §9 映射）；接入界面 | 进行中（管线完成，未接 UI） |
-| M4 | 编辑交互：选择/拖动/裁剪/分割/波纹删除/多轨道/吸附（模型已就位） | 待开始 |
+| M3 | FFmpeg 探测与取帧、波形峰值、播放时钟；编辑器改为 Project 驱动，预览显示真帧，`--open` 读 `.room` | **完成** |
+| M4 | 编辑交互：选择/拖动/裁剪/播放头/框选（`ui/hit.rs` 命中测试与手势机，已接入） | **完成** |
 | M5 | 导出：合成滤镜图、编码、响度（−14 LUFS 等）、宽高比 reframe | 待开始 |
 | M6 | 颜色/速度曲线/转场/字幕 | 待开始 |
 | M7 | Magic（AI）与 MCP 服务端（44 个工具，`docs/spec-engine.md` §8） | 待开始 |
