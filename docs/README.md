@@ -47,13 +47,27 @@ docs/
 | # | 内容 | 状态 |
 |---|---|---|
 | M0 | 工程骨架、4 套主题 1:1、五区布局、自绘图标族、离屏渲染验收管线 | **完成** |
-| M1 | 每个面板按 spec 精修到设计稿（尺寸/字号/间距/状态），窗口自绘标题栏 + 拖动 + 分栏拖拽 | 进行中 |
-| M2 | 数据模型：Project/Clip/Track/Marker/SpeedRamp/ColorGrade/Captions，`.room` JSON 读写 1:1，撤销栈 | 待开始 |
-| M3 | 媒体引擎：FFmpeg 解码 → 预览帧（`custom_area` + `Frame`）、波形、缩略图条带、播放时钟 | 待开始 |
-| M4 | 编辑操作：选择/拖动/裁剪/分割/波纹删除/复制/冻结帧/倒放/多轨道/吸附 | 待开始 |
+| M1 | 每个面板按设计稿精修（尺寸/字号/间距/状态）、自绘窗口按钮、分栏拖拽、V2 标题轨 | **完成** |
+| M2 | 数据模型：Project/Clip/Track/Marker/Caption/SpeedRamp/ColorGrade，`.room` JSON 读写，快照撤销栈，编辑操作（切割/删除/波纹/闭合/覆盖） | **完成** |
+| M3 | FFmpeg 探测与取帧、波形峰值、播放时钟（`docs/spec-engine.md` §9 映射）；接入界面 | 进行中（管线完成，未接 UI） |
+| M4 | 编辑交互：选择/拖动/裁剪/分割/波纹删除/多轨道/吸附（模型已就位） | 待开始 |
 | M5 | 导出：合成滤镜图、编码、响度（−14 LUFS 等）、宽高比 reframe | 待开始 |
 | M6 | 颜色/速度曲线/转场/字幕 | 待开始 |
-| M7 | Magic（AI）与 MCP 服务端 | 待开始 |
+| M7 | Magic（AI）与 MCP 服务端（44 个工具，`docs/spec-engine.md` §8） | 待开始 |
+
+## 现在的规模
+
+6 793 行 Rust、33 个单元测试全绿：
+
+```
+src/model/     id(113) clip(900) project(690) edit(470) file(320) undo(220)
+src/engine/    probe(300) frame(310) clock(230)
+src/theme.rs   478     Editroom 的 4 套调色板
+src/ui/        timeline(1093) library(564) preview(450) inspector(385)
+               icons(368) title_bar(100) splitter(115) mod(43)
+```
+
+模型的键名与 Swift 的 `Codable` 逐字对齐（`trackID` / `gainDB` / `linkID` / `inFrom` …），有测试盯着；旧工程缺 `solo`/`locked`/`lookIntensity` 也能读，与 Swift 的 `decodeIfPresent ?? 默认` 同义。撤销是整份 `Project` 快照栈（上限 200），拖拽按 0.8 s 合并成一步。
 
 ## cpui 上踩到的坑（已核实，写进代码注释）
 
