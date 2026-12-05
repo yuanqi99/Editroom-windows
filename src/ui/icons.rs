@@ -264,8 +264,12 @@ pub fn draw_weighted(p: &mut Painter<'_>, icon: LineIcon, rect: Rect, color: Col
 
     for path in icon.paths() {
         if path.len() == 1 {
+            // A dot: the canvas has no filled circle, so a square of the stroke's width is one.
             let (cx, cy) = at(path[0]);
-            p.circle((cx, cy), weight * 0.5, 0.0, color);
+            p.rect(
+                Rect::new(cx - weight * 0.5, cy - weight * 0.5, weight, weight),
+                color,
+            );
             continue;
         }
         for pair in path.windows(2) {

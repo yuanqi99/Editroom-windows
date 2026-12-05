@@ -5,9 +5,9 @@ use cpui::{App, Color, Rect, Sizing, Ui};
 
 use crate::theme::{self, AppTheme, ClipKind, Palette, hairline};
 use crate::ui::inspector::{self, Inspector};
-use crate::ui::library::{self, Library, MediaItem};
+use crate::ui::library::{self, Library, MediaItem, ThumbLook};
 use crate::ui::preview::{self, Preview};
-use crate::ui::timeline::{self, Timeline, TrackHeader};
+use crate::ui::timeline::{self, Clip, Timeline, TrackHeader};
 use crate::ui::title_bar::{self, TitleBar};
 
 /// `PanelLayout.libraryWidth` (`Model/Workspace.swift`), clamped as `ContentView.swift:34` does.
@@ -17,15 +17,18 @@ pub const LIBRARY_MAX: f32 = 440.0;
 /// `InspectorView.width` (`UI/InspectorView.swift:6`).
 pub const INSPECTOR_WIDTH: f32 = inspector::WIDTH;
 /// `PanelLayout.timelineHeight` (`Model/Workspace.swift`), clamped as `ContentView.swift:44` does.
-pub const TIMELINE_DEFAULT: f32 = 360.0;
+pub const TIMELINE_DEFAULT: f32 = 420.0;
 pub const TIMELINE_MIN: f32 = 170.0;
 /// `ContentView.swift:44`: the timeline may not take more than the window less this.
 pub const TIMELINE_TOP_MARGIN: f32 = 240.0;
 
 /// One media item in the panel. The real model keeps project assets; this is what the panel draws.
+/// The four rows are the design's own, so `--shot` can be compared with `redesign-mock.png`.
 struct MediaRow {
     name: String,
     detail: String,
+    look: ThumbLook,
+    selected: bool,
 }
 
 struct TrackRow {
@@ -47,6 +50,8 @@ pub struct EditroomApp {
     pub project_state: Option<String>,
     media: Vec<MediaRow>,
     tracks: Vec<TrackRow>,
+    /// The clips the timeline draws. The sample project's edit, so the panel has something to show.
+    clips: Vec<Clip<'static>>,
     playhead: f32,
     seconds_visible: f32,
     search: String,
@@ -58,6 +63,9 @@ pub struct EditroomApp {
     looped: bool,
     /// Set when drawing into memory (`--shot`), where there is no window to ask for its size.
     pub viewport: Option<(f32, f32)>,
+    /// The splitters, while one of them is being dragged.
+    library_drag: crate::ui::splitter::Drag,
+    timeline_drag: crate::ui::splitter::Drag,
 }
 
 impl Default for EditroomApp {
@@ -69,13 +77,51 @@ impl Default for EditroomApp {
             timeline_height: TIMELINE_DEFAULT,
             project_title: "Untitled".into(),
             project_state: None,
-            media: Vec::new(),
+            media: vec![
+                MediaRow {
+                    name: "Ridge walk".into(),
+                    detail: "0:42 · 3840×2160".into(),
+                    look: ThumbLook::Mountains,
+                    selected: true,
+                },
+                MediaRow {
+                    name: "Golden hour".into(),
+                    detail: "1:06 · 3840×2160".into(),
+                    look: ThumbLook::Warm,
+                    selected: false,
+                },
+                MediaRow {
+                    name: "Interview A".into(),
+                    detail: "6:18 · 1920×1080".into(),
+                    look: ThumbLook::Portrait,
+                    selected: false,
+                },
+                MediaRow {
+                    name: "Score v2".into(),
+                    detail: "3:12 · Audio".into(),
+                    look: ThumbLook::Wave,
+                    selected: false,
+                },
+            ],
             tracks: vec![
+                TrackRow { name: "V2".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
                 TrackRow { name: "V1".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
                 TrackRow { name: "A1".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: -3.0 },
+                TrackRow { name: "A2".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
             ],
-            playhead: 0.0,
-            seconds_visible: 60.0,
+            // The sample edit, cut to match `design/redesign-mock.png`: a title over two shots and an
+            // interview on the picture tracks, the interview's sound on A1, and the score running
+            // under all of it.
+            clips: vec![
+                Clip { track: "V2", start: 11.0, duration: 5.0, kind: ClipKind::Text, name: "The Coast", ..Default::default() },
+                Clip { track: "V1", start: 0.0, duration: 8.0, kind: ClipKind::Video, name: "Golden hour", ..Default::default() },
+                Clip { track: "V1", start: 8.0, duration: 12.0, kind: ClipKind::Video, name: "Ridge walk", speed: 2.0, selected: true, ..Default::default() },
+                Clip { track: "V1", start: 20.0, duration: 15.0, kind: ClipKind::Video, name: "Interview A", ..Default::default() },
+                Clip { track: "A1", start: 20.0, duration: 15.0, kind: ClipKind::Audio, name: "Interview A", ..Default::default() },
+                Clip { track: "A2", start: 0.0, duration: 50.0, kind: ClipKind::Audio, name: "Score v2", fade_in: 1.5, fade_out: 2.5, ..Default::default() },
+            ],
+            playhead: 12.0,
+            seconds_visible: 54.0,
             search: String::new(),
             tool_cut: false,
             snapping: true,
@@ -84,10 +130,11 @@ impl Default for EditroomApp {
             playing: false,
             looped: false,
             viewport: None,
+            library_drag: crate::ui::splitter::Drag::default(),
+            timeline_drag: crate::ui::splitter::Drag::default(),
         }
     }
 }
-
 impl EditroomApp {
     pub fn palette(&self) -> Palette {
         self.theme.palette(self.system_dark)
@@ -152,7 +199,8 @@ impl App for EditroomApp {
                         .map(|row| MediaItem {
                             name: &row.name,
                             detail: &row.detail,
-                            selected: false,
+                            selected: row.selected,
+                            look: row.look,
                         })
                         .collect();
                     library::draw(
@@ -162,19 +210,27 @@ impl App for EditroomApp {
                             palette: p,
                             items: &items,
                             search: &self.search,
+                            hovered: None,
+                            drop_hover: false,
                         },
                     );
                 }
-                self.v_hairline(ui, p);
+                // The splitter between the media panel and the viewer.
+                if let Some(x) = crate::ui::splitter::vertical(ui, p, &mut self.library_drag) {
+                    self.library_width =
+                        (x - crate::ui::splitter::HIT * 0.5).clamp(LIBRARY_MIN, LIBRARY_MAX);
+                }
                 preview::draw(
                     ui,
                     Preview {
                         palette: p,
-                        timecode: "00:00:00:00",
-                        duration: "00:00:00:00",
+                        timecode: "00:00:12:06",
+                        duration: "00:01:24:15",
                         playing: self.playing,
                         looped: self.looped,
                         fit: "Fit",
+                        picture: true,
+                        title: "The Coast",
                     },
                 );
                 self.v_hairline(ui, p);
@@ -182,15 +238,22 @@ impl App for EditroomApp {
                     ui,
                     Inspector {
                         palette: p,
-                        clip_name: "",
-                        clip_detail: "",
-                        speed: 1.0,
-                        volume_db: 0.0,
+                        clip_name: "Ridge walk",
+                        clip_detail: "V1 · 00:06:0:18",
+                        speed: 2.0,
+                        volume_db: -3.0,
+                        scale: 1.12,
+                        offset_x: 0,
+                        offset_y: -64,
                     },
                 );
             });
 
-            self.h_hairline(ui, p);
+            // The splitter between the editor and the timeline.
+            if let Some(y) = crate::ui::splitter::horizontal(ui, p, &mut self.timeline_drag) {
+                let ceiling = (window_h - TIMELINE_TOP_MARGIN).max(TIMELINE_MIN);
+                self.timeline_height = (window_h - y).clamp(TIMELINE_MIN, ceiling);
+            }
             {
                 let tracks: Vec<TrackHeader<'_>> = self
                     .tracks
@@ -208,10 +271,11 @@ impl App for EditroomApp {
                     .collect();
                 timeline::draw(
                     ui,
-                    timeline_h,
+                    self.timeline_height_for(window_h),
                     Timeline {
                         palette: p,
                         tracks: &tracks,
+                        clips: &self.clips,
                         seconds_visible: self.seconds_visible,
                         playhead: self.playhead,
                         snapping: self.snapping,

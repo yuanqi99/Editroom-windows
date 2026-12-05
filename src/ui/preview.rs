@@ -1,16 +1,28 @@
 //! The viewer: the picture, and the transport under it. (`UI/PreviewView.swift`,
-//! `UI/ViewerScreen.swift`.)
+//! `UI/ViewerScreen.swift`, drawn to `design/redesign-mock.png`.)
+//!
+//! The stage fits a 16:9 picture inside an 18-point margin and centres it; under it a 64-point
+//! transport carries the timecode on the left, five buttons around the middle, and the loop, the
+//! output meters, the zoom menu and full screen on the right.
 
-use cpui::{Color, Font, Rect, Sizing, Ui};
+use cpui::{Color, Font, Painter, Rect, Sizing, Ui};
 
 use crate::theme::Palette;
 use crate::ui::icons::{self, LineIcon};
+use crate::ui::library::{disc, fill_under, put, round_outline};
 use crate::ui::mono_font;
 
-/// The transport's height: the row of buttons under the picture.
-pub const TRANSPORT_HEIGHT: f32 = 44.0;
+/// The row of buttons and readouts under the picture.
+pub const TRANSPORT_HEIGHT: f32 = 64.0;
 /// The picture's margin inside the panel.
-pub const MARGIN: f32 = 16.0;
+pub const MARGIN: f32 = 18.0;
+/// The play button: a white disc inside a ring of `Theme.transport`.
+const PLAY_R: f32 = 22.75;
+const PLAY_RING: f32 = 27.5;
+/// How far the four step buttons sit from the middle, and their glyph size.
+const STEP_X: f32 = 52.0;
+const END_X: f32 = 95.0;
+const GLYPH: f32 = 15.0;
 
 pub struct Preview<'a> {
     pub palette: Palette,
@@ -22,107 +34,417 @@ pub struct Preview<'a> {
     pub looped: bool,
     /// "Fit", "Fill", …
     pub fit: &'a str,
+    /// Draw the stand-in picture (a ridge line at dusk) rather than the empty-stage prompt. There
+    /// is no decode path yet, so `--shot` uses this to show where the picture lands.
+    pub picture: bool,
+    /// The title burned over the stand-in picture.
+    pub title: &'a str,
 }
 
 pub fn draw(ui: &mut Ui<'_>, preview: Preview<'_>) {
     let p = preview.palette;
     ui.canvas(Sizing::FILL, Sizing::FILL).paint(move |mut painter| {
         let (w, h) = painter.size();
-        // The viewer stays black in every theme, light included (`Theme.swift:111`).
-        painter.rect(Rect::new(0.0, 0.0, w, h), Color::hex(0x000000));
+        // The viewer sits on the app's own background, not on pure black: the picture is what is
+        // black. (`PreviewView.swift:147`.)
+        painter.rect(Rect::new(0.0, 0.0, w, h), p.bg_c());
 
-        // The picture's frame: the largest 16:9 inside the margins, above the transport.
-        let stage_h = (h - TRANSPORT_HEIGHT - MARGIN * 2.0).max(0.0);
-        let stage_w = (w - MARGIN * 2.0).max(0.0);
-        let (pw, ph) = if stage_w / stage_h > 16.0 / 9.0 {
-            (stage_h * 16.0 / 9.0, stage_h)
+        let stage = Rect::new(0.0, 0.0, w, (h - TRANSPORT_HEIGHT).max(0.0));
+        let (px, py, pw, ph) = fit_16_9(stage, MARGIN);
+        let picture = Rect::new(px, py, pw, ph);
+
+        if preview.picture {
+            draw_scene(&mut painter, picture, preview.title);
         } else {
-            (stage_w, stage_w * 9.0 / 16.0)
-        };
-        let px = (w - pw) * 0.5;
-        let py = MARGIN + (stage_h - ph) * 0.5;
-        painter.rect(Rect::new(px, py, pw, ph), Color::hex(0x0E0E0E));
-        // Nothing is loaded yet: the hint in the middle of the picture.
-        let hint_font = Font::ui(12.0);
-        let hint = "No clip in the viewer";
-        let tw = painter.measure(hint_font, hint);
-        painter.text(
-            hint_font,
-            (px + (pw - tw) * 0.5, py + ph * 0.5),
-            hint,
-            Color::hex(0x4A4A48),
+            painter.rounded(picture, 10.0, Color::hex(0x000000));
+            draw_empty_prompt(&mut painter, picture);
+        }
+        round_outline(&mut painter, picture, 10.0, 1.0, p.ink_at(0.06));
+
+        draw_transport(&mut painter, w, h, p, &preview);
+    });
+}
+
+/// The largest 16:9 picture inside `stage`, less `margin` on every side, centred.
+fn fit_16_9(stage: Rect, margin: f32) -> (f32, f32, f32, f32) {
+    let avail_w = (stage.w - margin * 2.0).max(1.0);
+    let avail_h = (stage.h - margin * 2.0).max(1.0);
+    let (pw, ph) = if avail_w / avail_h > 16.0 / 9.0 {
+        (avail_h * 16.0 / 9.0, avail_h)
+    } else {
+        (avail_w, avail_w * 9.0 / 16.0)
+    };
+    (
+        stage.x + (stage.w - pw) * 0.5,
+        stage.y + (stage.h - ph) * 0.5,
+        pw,
+        ph,
+    )
+}
+
+// MARK: - The stand-in picture
+
+/// A dusk ridge line with a low sun: the mock's shot, drawn with the canvas' primitives so the
+/// picture region's position and size can be checked in `--shot`.
+fn draw_scene(painter: &mut Painter<'_>, rect: Rect, title: &str) {
+    // Sky: cool at the top, paling towards the horizon.
+    let sky = Rect::new(rect.x, rect.y, rect.w, rect.h * 0.66);
+    band(painter, sky, Color::hex(0x7F93A5), Color::hex(0xB6C2C8));
+
+    // The sun, low and soft.
+    let (sx, sy) = (rect.x + rect.w * 0.72, rect.y + rect.h * 0.29);
+    for i in (0..16).rev() {
+        let t = i as f32 / 15.0;
+        disc(
+            painter,
+            (sx, sy),
+            rect.w * 0.010 + t * rect.w * 0.038,
+            Color::hex(0xFDF8EC).alpha(0.035 + 0.055 * (1.0 - t)),
         );
+    }
+    disc(
+        painter,
+        (sx, sy),
+        rect.w * 0.011,
+        Color::hex(0xFFFDF4).alpha(0.95),
+    );
 
-        // The transport.
-        let ty = h - TRANSPORT_HEIGHT;
-        let cy = ty + TRANSPORT_HEIGHT * 0.5;
+    // Two ranges, solid, the far one paler.
+    fill_under(
+        painter,
+        rect,
+        &[
+            (0.00, 0.55),
+            (0.13, 0.40),
+            (0.24, 0.49),
+            (0.36, 0.33),
+            (0.47, 0.44),
+            (0.58, 0.36),
+            (0.69, 0.47),
+            (0.80, 0.35),
+            (0.90, 0.44),
+            (1.00, 0.40),
+        ],
+        Color::hex(0x5E6B73),
+        0.66,
+    );
+    fill_under(
+        painter,
+        rect,
+        &[
+            (0.00, 0.80),
+            (0.10, 0.68),
+            (0.22, 0.79),
+            (0.33, 0.66),
+            (0.45, 0.78),
+            (0.56, 0.67),
+            (0.68, 0.80),
+            (0.79, 0.69),
+            (0.90, 0.78),
+            (1.00, 0.71),
+        ],
+        Color::hex(0x4C585F),
+        0.66,
+    );
 
-        // The timecode, and the sequence's length dim after it.
-        let tc_font = mono_font(13.0);
-        let mut x = MARGIN + 4.0;
-        let baseline = cy + 4.5;
-        x = crate::ui::text_at(&mut painter, tc_font, x, baseline, preview.timecode, p.text_c());
-        let dur_font = mono_font(11.0);
-        painter.text(dur_font, (x + 8.0, baseline), format_args!("/ {}", preview.duration), p.text_faint_c());
+    // Ground, darkening to the bottom of the frame.
+    let ground = Rect::new(rect.x, rect.y + rect.h * 0.655, rect.w, rect.h * 0.345);
+    band(painter, ground, Color::hex(0x3A4331), Color::hex(0x272D22));
 
-        // The buttons, centred: to-start, back, play, forward, to-end.
-        let centre = w * 0.5;
-        let play_r = 17.0;
-        painter.circle((centre, cy), play_r, 0.0, Color::hex(0xEDEDEA));
+    // Three conifers.
+    for (fx, fh, fw) in [
+        (0.235_f32, 0.34_f32, 18.0_f32),
+        (0.277, 0.25, 14.0),
+        (0.645, 0.29, 16.0),
+    ] {
+        conifer(painter, rect, fx, fh, fw);
+    }
+
+    // The burned-in title.
+    if !title.is_empty() {
+        let font = Font::ui(33.0).weight(cpui::FontWeight::SEMIBOLD);
+        let tw = painter.measure(font, title);
+        put(
+            painter,
+            font,
+            33.0,
+            rect.x + (rect.w - tw) * 0.5,
+            rect.y + rect.h * 0.76,
+            title,
+            Color::hex(0xF6F6F4),
+        );
+    }
+}
+
+/// A vertical gradient as scan lines, the canvas' stand-in for `LinearGradient`.
+fn band(painter: &mut Painter<'_>, rect: Rect, top: Color, bottom: Color) {
+    let mut y = 0.0;
+    while y < rect.h {
+        let t = ((y + 0.5) / rect.h).min(1.0);
+        painter.rect(
+            Rect::new(rect.x, rect.y + y, rect.w, 1.0),
+            top.mix(bottom, t),
+        );
+        y += 1.0;
+    }
+}
+
+/// A fir: a solid triangle, scan line by scan line.
+fn conifer(painter: &mut Painter<'_>, rect: Rect, fx: f32, fh: f32, fw: f32) {
+    let base = rect.y + rect.h * 0.655 + rect.h * 0.02;
+    let top = base - rect.h * fh;
+    let x = rect.x + rect.w * fx;
+    let mut y = top;
+    while y < base {
+        let t = ((y - top) / (base - top)).clamp(0.0, 1.0);
+        let w = (fw * t).max(0.6);
+        painter.rect(Rect::new(x - w * 0.5, y, w, 1.0), Color::hex(0x161B13));
+        y += 1.0;
+    }
+}
+
+// MARK: - Empty stage
+
+/// Nothing in the sequence: the dashed frame, the film glyph and the two lines that tell you what
+/// to do. (`PreviewView.swift:464`; `design/first-launch-mock.png`.)
+fn draw_empty_prompt(painter: &mut Painter<'_>, picture: Rect) {
+    let frame = Rect::new(
+        picture.x + picture.w * 0.19,
+        picture.y + picture.h * 0.21,
+        picture.w * 0.62,
+        picture.h * 0.58,
+    );
+    dashed_rounded(painter, frame, 16.0, 1.5, Color::hex(0x333333));
+
+    // The film frame with its arrow.
+    let gw = 46.0_f32;
+    let gh = 32.0_f32;
+    let gx = frame.x + (frame.w - gw) * 0.5 - 10.0;
+    let gy = frame.y + frame.h * 0.22;
+    round_outline(painter, Rect::new(gx, gy, gw, gh), 4.0, 1.3, Color::hex(0x8A8A86));
+    for i in 0..5 {
+        let fx = gx + 6.0 + i as f32 * 8.0;
+        painter.rect(Rect::new(fx, gy + 2.6, 4.0, 3.0), Color::hex(0x8A8A86));
+        painter.rect(Rect::new(fx, gy + gh - 5.6, 4.0, 3.0), Color::hex(0x8A8A86));
+    }
+    let ax = gx + gw + 9.0;
+    let ay = gy - 4.0;
+    painter.line((ax, ay), (ax, ay + 18.0), 1.4, Color::hex(0xA8A8A4));
+    painter.line((ax - 4.0, ay + 13.0), (ax, ay + 18.0), 1.4, Color::hex(0xA8A8A4));
+    painter.line((ax + 4.0, ay + 13.0), (ax, ay + 18.0), 1.4, Color::hex(0xA8A8A4));
+
+    let head = Font::ui(13.0).weight(cpui::FontWeight::SEMIBOLD);
+    let line = "Drop video, audio or images anywhere";
+    let tw = painter.measure(head, line);
+    put(
+        painter,
+        head,
+        13.0,
+        frame.x + (frame.w - tw) * 0.5,
+        frame.y + frame.h * 0.62,
+        line,
+        Color::hex(0xF2F2F0),
+    );
+
+    let sub = Font::ui(11.0);
+    let note = "or press ⌘I to import  ·  MP4, MOV, MKV, WebM, WAV, MP3, JPG, PNG";
+    let nw = painter.measure(sub, note);
+    put(
+        painter,
+        sub,
+        11.0,
+        frame.x + (frame.w - nw) * 0.5,
+        frame.y + frame.h * 0.62 + 24.0,
+        note,
+        Color::hex(0x6E6E6B),
+    );
+}
+
+/// A dashed rounded rectangle: the perimeter is walked by arc length so the dashes keep their
+/// rhythm through the corners.
+fn dashed_rounded(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    radius: f32,
+    width: f32,
+    color: Color,
+) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let r = radius.min(rect.w * 0.5).min(rect.h * 0.5);
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let sx = (w - r * 2.0).max(0.0);
+    let sy = (h - r * 2.0).max(0.0);
+    let arc = FRAC_PI_2 * r;
+    let total = 2.0 * sx + 2.0 * sy + 4.0 * arc;
+    if total <= 0.0 {
+        return;
+    }
+
+    // A point on the perimeter at arc length `t`, clockwise from the top-left corner.
+    let at = |t0: f32| -> (f32, f32) {
+        let mut t = t0.rem_euclid(total);
+        if t < sx {
+            return (x + r + t, y);
+        }
+        t -= sx;
+        if t < arc {
+            let a = -PI * 0.5 + t / r;
+            return (x + w - r + r * a.cos(), y + r + r * a.sin());
+        }
+        t -= arc;
+        if t < sy {
+            return (x + w, y + r + t);
+        }
+        t -= sy;
+        if t < arc {
+            let a = t / r;
+            return (x + w - r + r * a.cos(), y + h - r + r * a.sin());
+        }
+        t -= arc;
+        if t < sx {
+            return (x + w - r - t, y + h);
+        }
+        t -= sx;
+        if t < arc {
+            let a = PI * 0.5 + t / r;
+            return (x + r + r * a.cos(), y + h - r + r * a.sin());
+        }
+        t -= arc;
+        if t < sy {
+            return (x, y + h - r - t);
+        }
+        t -= sy;
+        let a = PI + t / r;
+        (x + r + r * a.cos(), y + r + r * a.sin())
+    };
+    let _ = TAU;
+
+    let (dash, gap) = (5.0_f32, 4.0_f32);
+    let mut t = 0.0;
+    while t < total {
+        let end = (t + dash).min(total);
+        let mut prev = at(t);
+        let mut u = t;
+        while u < end {
+            u = (u + 1.5).min(end);
+            let next = at(u);
+            painter.line(prev, next, width, color);
+            prev = next;
+        }
+        t += dash + gap;
+    }
+}
+
+// MARK: - Transport
+
+fn draw_transport(painter: &mut Painter<'_>, w: f32, h: f32, p: Palette, preview: &Preview<'_>) {
+    let cy = h - TRANSPORT_HEIGHT * 0.5;
+
+    // The playhead's timecode, then the sequence's length in its quieter mono.
+    let tc_font = mono_font(20.0);
+    let baseline = cy + 7.0;
+    put(painter, tc_font, 20.0, 23.0, baseline, preview.timecode, p.text_c());
+    let tc_w = painter.measure(tc_font, preview.timecode);
+    let dur_font = mono_font(13.0);
+    put(
+        painter,
+        dur_font,
+        13.0,
+        23.0 + tc_w + 9.0,
+        baseline,
+        format_args!("/ {}", preview.duration),
+        p.text_dim_c(),
+    );
+
+    // The middle: two step buttons a side around the play button.
+    let mid = w * 0.5;
+    for (dx, icon) in [
+        (-END_X, LineIcon::ToStart),
+        (-STEP_X, LineIcon::StepBack),
+        (STEP_X, LineIcon::StepForward),
+        (END_X, LineIcon::ToEnd),
+    ] {
         icons::draw(
-            &mut painter,
-            if preview.playing {
-                LineIcon::Pause
-            } else {
-                LineIcon::Play
-            },
-            Rect::new(centre - 7.0, cy - 7.0, 14.0, 14.0),
-            Color::hex(0x0A0A0A),
-        );
-        let icon_at = |painter: &mut cpui::Painter<'_>, cx: f32, icon: LineIcon| {
-            icons::draw(
-                painter,
-                icon,
-                Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0),
-                p.text_dim_c(),
-            );
-        };
-        icon_at(&mut painter, centre - play_r - 22.0, LineIcon::ToStart);
-        icon_at(&mut painter, centre - play_r - 48.0, LineIcon::StepBack);
-        icon_at(&mut painter, centre + play_r + 22.0, LineIcon::StepForward);
-        icon_at(&mut painter, centre + play_r + 48.0, LineIcon::ToEnd);
-
-        // The right-hand controls: loop, the fit menu and full screen.
-        let mut rx = w - MARGIN;
-        let pill_font = Font::ui(11.0);
-        let fit_w = 44.0;
-        let fit_rect = Rect::new(rx - fit_w, cy - 11.0, fit_w, 22.0);
-        painter.rounded(fit_rect, 5.0, p.ink_at(0.08));
-        let fit_text_w = painter.measure(pill_font, preview.fit);
-        painter.text(
-            pill_font,
-            (fit_rect.x + (fit_w - fit_text_w) * 0.5, cy + 4.0),
-            preview.fit,
-            p.text_c(),
-        );
-        rx = fit_rect.x - 14.0;
-        icons::draw(
-            &mut painter,
-            LineIcon::FullScreen,
-            Rect::new(rx - 14.0, cy - 7.0, 14.0, 14.0),
+            painter,
+            icon,
+            Rect::new(mid + dx - GLYPH * 0.5, cy - GLYPH * 0.5, GLYPH, GLYPH),
             p.text_dim_c(),
         );
-        rx -= 30.0;
-        let loop_color = if preview.looped {
+    }
+    disc(painter, (mid, cy), PLAY_RING, p.transport_c());
+    disc(painter, (mid, cy), PLAY_R, p.text_c());
+    let glyph = if preview.playing {
+        LineIcon::Pause
+    } else {
+        LineIcon::Play
+    };
+    // The triangle sits a touch right of centre, as the mock's does.
+    let off = if preview.playing { 0.0 } else { 1.5 };
+    icons::draw(
+        painter,
+        glyph,
+        Rect::new(mid - 11.0 + off, cy - 12.0, 24.0, 24.0),
+        p.on_text_c(),
+    );
+
+    // The right-hand group, laid out from the edge inwards as the mock measures it.
+    icons::draw(
+        painter,
+        LineIcon::FullScreen,
+        Rect::new(w - 36.0 - GLYPH * 0.5, cy - GLYPH * 0.5, GLYPH, GLYPH),
+        p.text_dim_c(),
+    );
+
+    // The zoom menu: "Fit" and a chevron in a small raised pill.
+    let pill_h = 24.0;
+    let fit_font = Font::ui(11.5).weight(cpui::FontWeight::MEDIUM);
+    let fit_w = painter.measure(fit_font, preview.fit);
+    let pill_w = fit_w + 30.0;
+    let pill = Rect::new(w - 56.0 - pill_w, cy - pill_h * 0.5, pill_w, pill_h);
+    painter.rounded(pill, 6.0, p.raised_c());
+    put(
+        painter,
+        fit_font,
+        11.5,
+        pill.x + 10.0,
+        cy + 4.0,
+        preview.fit,
+        p.text_dim_c(),
+    );
+    let chev = pill.x + pill.w - 14.0;
+    painter.line((chev - 3.0, cy - 0.5), (chev, cy + 3.0), 1.4, p.text_dim_c());
+    painter.line((chev + 3.0, cy - 0.5), (chev, cy + 3.0), 1.4, p.text_dim_c());
+
+    // The output meters: two four-point columns, the mock's low-level idle reading.
+    for col in 0..2 {
+        let mx = w - 123.0 + col as f32 * 6.0;
+        let lit = if col == 0 { 8 } else { 7 };
+        draw_meter(painter, mx, cy - 12.0, 4.0, 24.0, lit, p);
+    }
+
+    // Loop.
+    icons::draw(
+        painter,
+        LineIcon::Repeat,
+        Rect::new(w - 147.0 - GLYPH * 0.5, cy - GLYPH * 0.5, GLYPH, GLYPH),
+        if preview.looped {
             p.accent_c()
         } else {
             p.text_dim_c()
-        };
-        icons::draw(
-            &mut painter,
-            LineIcon::Repeat,
-            Rect::new(rx - 14.0, cy - 7.0, 14.0, 14.0),
-            loop_color,
+        },
+    );
+}
+
+/// One meter column: 2-point segments a point apart, lit from the bottom. (`TimelinePanel.swift:706`.)
+fn draw_meter(painter: &mut Painter<'_>, x: f32, y: f32, w: f32, h: f32, lit: i32, p: Palette) {
+    let seg = 2.0;
+    let gap = 1.0;
+    let n = (((h + gap) / (seg + gap)).floor() as i32).max(4);
+    for i in 0..n {
+        let sy = y + h - (i + 1) as f32 * (seg + gap) + gap;
+        painter.rect(
+            Rect::new(x, sy, w, seg),
+            if i < lit { p.meter_low_c() } else { p.well_c() },
         );
-    });
+    }
 }

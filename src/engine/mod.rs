@@ -1,3 +1,5 @@
+//! Re-exports the modules' own items for callers that only need one name.
+#![allow(unused_imports)]
 //! The parts that touch media: probing what a file is, and (later) decoding frames, drawing
 //! waveforms, mixing audio and exporting.
 //!

@@ -29,12 +29,24 @@ pub fn draw(ui: &mut Ui<'_>, bar: TitleBar<'_>) {
             let (w, h) = painter.size();
             painter.rect(Rect::new(0.0, 0.0, w, h), p.panel_c());
 
-            // The three window buttons, dimmed while the window is in the background.
+            // The three window buttons, dimmed while the window is in the background. A filled
+            // circle is a rounded square at the radius, since the canvas only strokes circles.
             let alpha = if bar.focused { 1.0 } else { 0.45 };
             let colours = [0xFF5F57_u32, 0xFEBC2E, 0x28C840];
             let mut x = 20.0;
             for hex in colours {
-                painter.circle((x + LIGHT * 0.5, h * 0.5), LIGHT * 0.5, 0.0, cpui::Color::hex(hex).alpha(alpha));
+                let radius = LIGHT * 0.5;
+                let centre = (x + radius, h * 0.5);
+                painter.rounded(
+                    Rect::new(
+                        centre.0 - radius,
+                        centre.1 - radius,
+                        radius * 2.0,
+                        radius * 2.0,
+                    ),
+                    radius,
+                    cpui::Color::hex(hex).alpha(alpha),
+                );
                 x += LIGHT + LIGHT_GAP;
             }
 
