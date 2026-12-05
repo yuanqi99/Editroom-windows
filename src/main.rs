@@ -2,6 +2,7 @@
 
 mod app;
 mod engine;
+mod magic;
 mod mcp;
 mod model;
 mod shot;
@@ -69,6 +70,50 @@ fn main() -> Result<(), cpui::Error> {
     // `--at <seconds>`: where the playhead starts, so a still can be compared at a known time.
     if let Some(at) = value_of("--at").and_then(|text| text.parse::<f64>().ok()) {
         editor.clock.seek(at);
+    }
+
+    // `--magic <request>`: read the request into edits and apply them, then say what happened.
+    // `--print` reports the plan without touching the project; `--export` writes the result.
+    if let Some(request) = value_of("--magic") {
+        let plan = magic::plan(&request, &editor.project);
+        println!("plan: {} edit(s)", plan.edits.len());
+        for edit in &plan.edits {
+            println!("  · {}", edit.label());
+        }
+        for understood in &plan.understood {
+            println!("  understood: {understood}");
+        }
+        for ignored in &plan.ignored {
+            println!("  could not read: {ignored}");
+        }
+        if value_of("--print").is_none() {
+            let outcome = magic::apply(&mut editor.project, &mut editor.history, &plan.edits);
+            for line in &outcome.done {
+                println!("  done: {line}");
+            }
+            for line in &outcome.skipped {
+                println!("  skipped: {line}");
+            }
+            editor.dirty = true;
+            if let Some(path) = value_of("--save-as") {
+                let mut project = editor.project.clone();
+                match model::file::save(std::path::Path::new(&path), &mut project) {
+                    Ok(()) => println!("saved {path}"),
+                    Err(error) => eprintln!("cannot save: {error}"),
+                }
+            }
+            if let Some(path) = value_of("--export") {
+                let settings = engine::Settings::for_project(&editor.project, &path);
+                match engine::plan(&editor.project, &settings) {
+                    Ok(export) => match engine::run_export(&export, |_| {}) {
+                        Ok(()) => println!("wrote {}", export.output.display()),
+                        Err(error) => eprintln!("export failed: {error}"),
+                    },
+                    Err(error) => eprintln!("cannot plan the export: {error}"),
+                }
+            }
+        }
+        return Ok(());
     }
 
     // `--export <file>`: write the edit with ffmpeg, no window involved.
