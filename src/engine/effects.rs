@@ -18,19 +18,33 @@
 //! | Hue/Saturation, master | HSL over a 32³ cube (`ClipEffects.swift:70-91`) | `huesaturation=colors=a` + `lutrgb` | hue exact, saturation close, lightness close |
 //! | Hue/Saturation, six bands | same cube, per-hue weight ±15° full / ±45° zero (`:76-85`) | one `huesaturation` per band | window is ffmpeg's hard one, not the taper; see `band_filters` |
 //! | Levels | same cube, after the shifts (`:47-53`) | `grade::levels_chain` — not here | exact; the caller owns it |
-//! | Green screen | 48³ key cube, premultiplied alpha (`:120-172`) | **nothing** | no alpha in the graph; see `key_chain` |
-//! | Mask | rounded rect, feather, rotation, invert, shadow (`:180-240`) | `drawbox` bands | rectangle and keep-outside only; see `drawbox_chain` |
-//! | Drop shadow | alpha mask, blur, offset (`:242-268`) | **nothing** | needs alpha; see `drawbox_chain` |
+//! | Green screen | 48³ key cube, premultiplied alpha (`:120-172`) | `colorkey` into alpha | in the alpha chain only; see `chroma_key_filters` |
+//! | Mask | rounded rect, feather, rotation, invert, shadow (`:180-240`) | `drawbox` bands, or `geq` into alpha | alpha chain: rect, corners, feather; see `mask_alpha_filters` |
+//! | Drop shadow | alpha mask, blur, offset (`:242-268`) | `<clip>` split + `gblur` + `overlay` | alpha chain only; the numbers come from `mask_shadow` |
 //! | Voice isolation | voice/rest stems (`AudioEnhancer.swift:8-15`) | `afftdn` | denoise, not source separation |
 //!
-//! Everything here is a `-vf`/`-af` fragment: no labels, no inputs, no format changes. The one
-//! invariant is that a clip with no effects (or with them switched off) gets the empty string, so a
-//! caller can splice the result in unconditionally:
+//! Everything here is a `-vf`/`-af` fragment: no labels, no inputs, and — in the plain chain — no
+//! format changes. The one invariant is that a clip with no effects (or with them switched off) gets
+//! the empty string, so a caller can splice the result in unconditionally:
 //!
 //! ```ignore
 //! let chain = engine::effects::video_chain(clip);   // "" or "huesaturation=…,drawbox=…"
 //! if !chain.is_empty() { filter.push(','); filter.push_str(&chain); }
 //! ```
+//!
+//! # Two chains, one picture
+//!
+//! The keyer and the mask's feather write **alpha**, and the plain export graph has no alpha plane:
+//! its clips land in `concat`/`xfade`, and the encoder is told `-pix_fmt yuv420p`. Dropping alpha
+//! off a keyed picture does not give "no keying", it gives a smear — so the plain chain paints what
+//! it can with `drawbox` bands and emits no key at all ([`video_chain`]).
+//!
+//! [`video_chain_alpha`] is the other chain: the one a caller uses when it has built an alpha plane
+//! (`format=yuva420p`) and will composite the clip with `overlay`. It adds the same hue shift, then
+//! the green screen as `chromakey`, then the mask as a `geq` that writes the rectangle — corners and
+//! feather included — into the alpha plane, intersected with whatever the key already took away.
+//! [`needs_alpha`] says which clips want that chain at all, so a project without these effects runs
+//! the plain one and its command line does not change.
 
 use crate::model::{
     ChromaKey, Clip, ClipKind, ClipMask, HueRange, HueSaturation, HueShift, VoiceIsolation,
@@ -58,6 +72,63 @@ const ZERO: f64 = 5e-5;
 /// compositor and leaves the border alone.
 pub fn video_chain(clip: &Clip) -> String {
     join(&[hue_chain(clip), mask_chain(clip)])
+}
+
+/// The picture filters for one clip when the caller has an alpha plane for it: the same hue shift,
+/// then the green screen, then the mask — both of them writing alpha instead of paint.
+///
+/// This is the chain [`video_chain`] cannot be: `chromakey` leaves the screen's colour in place and
+/// takes the pixels away with alpha, and `drawbox=black` becomes a `geq` over the alpha plane, so
+/// what the mask drops is transparent and the track below shows through. Call it only for a clip
+/// [`needs_alpha`] (or for a masked clip that sits above another picture), and only after the chain
+/// has been switched to `format=yuva420p`.
+///
+/// A clip with no effects still gets the empty string here, so both chains splice in the same way.
+pub fn video_chain_alpha(clip: &Clip) -> String {
+    if !draws_picture_effects(clip.kind) {
+        return String::new();
+    }
+    join(&[
+        hue_chain(clip),
+        alpha_key_chain(clip.green_screen.as_ref()),
+        mask_alpha_filters(clip.mask.as_ref()),
+    ])
+}
+
+/// Whether this clip's own effects can only land on an alpha plane: a green screen, or a mask whose
+/// feather, corners or shadow has something to say. A plain rectangle is not in the list — the
+/// `drawbox` bands say the same thing over a black base, and leaving it there keeps the plain graph
+/// literally unchanged for every project that has no use for alpha.
+pub fn needs_alpha(clip: &Clip) -> bool {
+    if !draws_picture_effects(clip.kind) {
+        return false;
+    }
+    let keyed = clip.green_screen.as_ref().is_some_and(|key| key.on);
+    let soft_mask = clip.mask.as_ref().is_some_and(|mask| {
+        mask.on
+            && (mask.feather > ZERO
+                || mask.corners > ZERO
+                || mask.shadow.is_some_and(|shadow| shadow > ZERO))
+    });
+    keyed || soft_mask
+}
+
+/// Whether this clip draws a mask window at all — a mask that is on and does not simply cover the
+/// frame.
+///
+/// A caller that puts the clip *above* another picture wants this: there the difference between
+/// "black outside the window" and "transparent outside the window" is the whole point, so even a
+/// square-cornered mask goes through [`video_chain_alpha`] rather than the `drawbox` bands.
+pub fn mask_visible(clip: &Clip) -> bool {
+    if !draws_picture_effects(clip.kind) {
+        return false;
+    }
+    clip.mask.as_ref().is_some_and(|mask| {
+        mask.on
+            && !(mask.width.clamp(0.0, 1.0) >= 1.0 - 1e-6
+                && mask.height.clamp(0.0, 1.0) >= 1.0 - 1e-6
+                && !mask.keep_outside)
+    })
 }
 
 /// Hue/Saturation, whose colours the compositor builds into a cube after the grade
@@ -112,51 +183,94 @@ fn draws_footage_effects(kind: ClipKind) -> bool {
 
 // ---- Green screen -------------------------------------------------------------------------
 
-/// The green screen, skipped: **this file never emits a keying filter**, and here is why.
+/// The green screen in a chain that has no alpha plane: nothing, and that is the honest answer.
 ///
-/// `chromakey` (what the mapping would be, [`chroma_key_filters`]) does not paint the screen's
-/// colour away; it writes **alpha** and premultiplies the picture by it, exactly as Swift's cube
-/// does (`ClipEffects.swift:158-161`: `out.r * alpha`, `out.a = alpha`). Nothing downstream of a
-/// clip in this exporter can show that alpha:
+/// `chromakey` does not paint the screen's colour away; it writes **alpha** and leaves the colour
+/// where the picture was kept, exactly as Swift's cube does (`ClipEffects.swift:158-161`:
+/// `out.r * alpha`, `out.a = alpha`). Nowhere in the plain export graph can that alpha be seen:
 ///
-/// - `src/engine/export.rs:437-462` builds each clip's picture chain and ends it at a label that
-///   goes straight into `concat` or `xfade` (`:488-501`), neither of which carries alpha;
-/// - the only alpha host in the graph is the *layer* canvas (`export.rs:545`, `yuva420p`) for
-///   titles and solids, and a clip's picture is never one of those;
-/// - the encoder is told `-pix_fmt yuv420p` (`export.rs:748`), so any alpha that did survive would
-///   be dropped at the end anyway.
+/// - a clip's picture ends at a label that goes straight into `concat` or `xfade`, and `xfade`
+///   refuses a `yuva420p` input outright — ffmpeg negotiates an opaque format for it, and the
+///   screen comes back with the alpha gone;
+/// - the encoder is told `-pix_fmt yuv420p`, so anything that did survive is dropped at the end;
+/// - dropping alpha off a premultiplied picture is not "no keying", it is a smear: the screen goes
+///   black and what was kept is darkened by its own coverage, over the whole clip.
 ///
-/// Dropping alpha from a premultiplied picture is not "no keying", it is a smear: the screen turns
-/// black and what was kept is darkened by its own coverage, over the whole clip. A blank chain
-/// leaves the picture as it was, which is the honest result of "this exporter cannot composite".
+/// A blank chain leaves the picture as it was. [`video_chain_alpha`] is where the key goes instead,
+/// once the caller has an alpha plane to hold it and an `overlay` to show it.
 fn key_chain(_key: Option<&ChromaKey>) -> String {
     String::new()
 }
 
-/// The ffmpeg filter `key_chain` would use once a graph has alpha to put it in.
+/// The green screen, as the filter that writes the clip's alpha — the half of the effect that needs a
+/// plane to land in, and so only ever emitted by [`video_chain_alpha`].
+///
+/// `colorkey` measures the distance between a pixel's colour and the key colour: a pixel within
+/// `similarity` of it is taken away, and over the next `blend` the alpha ramps back to opaque. That
+/// is the same shape as Swift's `smoothstep(low, low + width, amount)` (`ClipEffects.swift:139-140`),
+/// and the sliders map onto it in [`chroma_key_filters`].
+fn alpha_key_chain(key: Option<&ChromaKey>) -> String {
+    match key {
+        Some(key) => chroma_key_filters(key),
+        None => String::new(),
+    }
+}
+
+/// The green screen, as a keying filter with the two sliders mapped onto its distance scale.
 ///
 /// `ClipEffects.table` (`ClipEffects.swift:134-172`) keys on how far the screen's channel is above
 /// the other two: `amount = screen - max(other, other)`, gone by `smoothstep(low, low + width,
 /// amount)`, with `low = 0.32 * (1 - threshold / 100) + 0.02` and `width = 0.01 + feather / 100 *
-/// 0.3` (`:139-140`). `chromakey` measures a distance from the key colour instead, so the two
-/// sliders only share the direction of the knob: threshold 0 is similarity 0 and threshold 100 is
-/// similarity 1. The straight `threshold / 100` here is the mapping this port fixes; a curve that
-/// copied Swift's `0.32 * (1 - t) + 0.02` would key far less at the same slider position, because
-/// a channel's lead over two others and a colour distance are not the same measurement.
+/// 0.3` (`:139-140`). ffmpeg measures distance between two colours instead, on a scale of its own, so
+/// the sliders have to be placed on that scale rather than divided by 100.
 ///
-/// Not called from [`video_chain`]: see `key_chain`.
+/// `colorkey` rather than `chromakey`, for two measured reasons (ffmpeg 8.1.1, `alphaextract` over a
+/// colour wheel, `blend=0`):
+///
+/// - **Where the screen sits.** `chromakey` compresses every colour into about 0.55 of chroma
+///   distance: a real screen (`#00B140`) at 0.069, but skin at 0.23 and grey and white at 0.19 —
+///   there is hardly room between a screen and the person in front of it, and a straight map of the
+///   slider keys the subject. `colorkey` spreads the same colours over about 0.87: screen 0.18,
+///   grey 0.41, skin 0.56, red 0.64, white 0.87.
+/// - **What it writes.** `chromakey`'s alpha has a defect in this build: when a colour sits a little
+///   above the threshold, the first row of the frame and the first column of each slice lose their
+///   alpha, which shows up as a hairline and speckles. `colorkey` writes the plane cleanly.
+///
+/// So: `threshold` 0…100 is the distance within which a pixel is taken away, `0.85 * threshold / 100`
+/// — the default 40 lands on 0.34, which keys a real screen (0.18) and pure green (0.29) and leaves
+/// skin, grey, white and red alone. `feather` is the width of the ramp beyond it, `0.2 * feather /
+/// 100`: 0.02 at the default 10.
+///
+/// `colorkey` keys in RGB, so the string carries the conversion in and back out again
+/// (`format=rgba` … `format=yuva420p`): on a `yuva420p` input it refuses to keep the alpha plane at
+/// all. A blue screen is the same filter with `color=blue`.
 pub fn chroma_key_filters(key: &ChromaKey) -> String {
     if !key.on {
         return String::new();
     }
     let colour = if key.blue { "blue" } else { "green" };
-    let similarity = (key.threshold / 100.0).clamp(0.0, 1.0);
-    let blend = (key.feather / 100.0).clamp(0.0, 1.0);
     format!(
-        "chromakey=color={colour}:similarity={}:blend={}",
-        num(similarity),
-        num(blend)
+        "format=rgba,colorkey=color={colour}:similarity={}:blend={},format=yuva420p",
+        num(key_similarity(key)),
+        num(key_blend(key))
     )
+}
+
+/// The colorkey distance a `threshold` of 100 asks for: the widest distance measured between two
+/// colours (white against green, 0.87).
+const KEY_DISTANCE_MAX: f64 = 0.85;
+
+/// The widest soft edge, on the same scale: `feather` 100 ramps over a fifth of it.
+const KEY_BLEND_MAX: f64 = 0.2;
+
+/// `threshold` 0…100 onto `colorkey`'s distance scale. See [`chroma_key_filters`] for the numbers.
+fn key_similarity(key: &ChromaKey) -> f64 {
+    KEY_DISTANCE_MAX * (key.threshold / 100.0).clamp(0.0, 1.0)
+}
+
+/// `feather` 0…100 as the width of the alpha ramp.
+fn key_blend(key: &ChromaKey) -> f64 {
+    KEY_BLEND_MAX * (key.feather / 100.0).clamp(0.0, 1.0)
 }
 
 // ---- Mask ---------------------------------------------------------------------------------
@@ -169,6 +283,108 @@ fn mask_filters(mask: Option<&ClipMask>) -> String {
         return String::new();
     }
     drawbox_chain(mask)
+}
+
+// ---- Mask, written into alpha ---------------------------------------------------------------
+
+/// The mask as a `geq` over the alpha plane: the rectangle, its corners, and its feather.
+///
+/// This is what the mask's `drawbox` bands cannot do. Swift hands `CIBlendWithMask` a white shape on
+/// black with an **empty** background (`ClipEffects.swift:187-191`), so outside the window is
+/// transparent — which only means anything once something is underneath, and only reaches the file
+/// once the graph has an alpha plane. Over a black base the two agree; over another picture the
+/// difference is the feature.
+///
+/// The shape is a rounded rectangle, written as its signed distance from the pixel, in pixels:
+///
+/// ```text
+/// qx = |X - cx| - (halfW - r)          r = corners / 100 · min(halfW, halfH)
+/// qy = |Y - cy| - (halfH - r)
+/// d  = min(max(qx, qy), 0) + hypot(max(qx, 0), max(qy, 0)) - r
+/// ```
+///
+/// `d` is negative inside the window, and `corners = 0` reduces it to the plain rectangle (`r = 0`
+/// leaves `min(max(qx,qy),0)`), so one expression covers both. `feather` turns the edge into a ramp
+/// from `0` at the boundary to `255` a feather's width inside it; with no feather it is a hard step.
+/// `keepOutside` inverts the shape. `rotation` still has no answer here (a rotated rectangle is not a
+/// distance field this can write), and is left out rather than faked.
+///
+/// `W` and `H` are `geq`'s own variables, so the expression never has to know the frame size. The
+/// result multiplies the alpha that is already there (`p(X,Y)` is the input pixel of the plane being
+/// written), so a green screen and a mask on one clip cut the picture between them instead of one
+/// overwriting the other.
+pub fn mask_alpha_filters(mask: Option<&ClipMask>) -> String {
+    let Some(mask) = mask else {
+        return String::new();
+    };
+    if !mask.on {
+        return String::new();
+    }
+    let width = mask.width.clamp(0.0, 1.0);
+    let height = mask.height.clamp(0.0, 1.0);
+    if width >= 1.0 - 1e-6 && height >= 1.0 - 1e-6 && !mask.keep_outside {
+        // The window covers the frame: there is nothing outside it to drop.
+        return String::new();
+    }
+    let inside = rounded_rect_distance(mask);
+    let shape = match feather_pixels(mask) {
+        Some(feather) => format!("clip(255*(-{inside})/({feather}*H),0,255)"),
+        None => format!("if(lt({inside},0),255,0)"),
+    };
+    let shape = if mask.keep_outside {
+        format!("(255-{shape})")
+    } else {
+        shape
+    };
+    format!("geq=lum='p(X,Y)':a='{shape}*p(X,Y)/255'")
+}
+
+/// The window's signed distance from a pixel, as a `geq` expression in `X`, `Y`, `W` and `H`:
+/// negative inside, positive outside, in pixels. See [`mask_alpha_filters`].
+fn rounded_rect_distance(mask: &ClipMask) -> String {
+    let half_w = format!("{}*W", num(mask.width.clamp(0.0, 1.0) / 2.0));
+    let half_h = format!("{}*H", num(mask.height.clamp(0.0, 1.0) / 2.0));
+    let centre_x = format!("{}*W", num(mask.x.clamp(0.0, 1.0)));
+    let centre_y = format!("{}*H", num(mask.y.clamp(0.0, 1.0)));
+    // 100 is the full circle: the radius cannot be more than half the shorter side.
+    let radius = format!(
+        "{}*min({half_w},{half_h})",
+        num((mask.corners / 100.0).clamp(0.0, 1.0))
+    );
+    let qx = format!("abs(X-{centre_x})-({half_w}-{radius})");
+    let qy = format!("abs(Y-{centre_y})-({half_h}-{radius})");
+    format!("(min(max({qx},{qy}),0)+hypot(max({qx},0),max({qy},0))-{radius})")
+}
+
+/// `feather`, in points on a 1080-pixel frame (`ClipMask.feather`), as a `geq` expression in `H`;
+/// `None` when the edge is hard.
+fn feather_pixels(mask: &ClipMask) -> Option<String> {
+    let feather = mask.feather.max(0.0) / 1080.0;
+    if feather <= ZERO {
+        return None;
+    }
+    Some(num(feather))
+}
+
+/// The mask's drop shadow, as the three numbers the compositor needs: opacity 0…1, blur, and the
+/// distance it is thrown — the last two in points on a 1080-pixel frame.
+///
+/// `ClipMask.dropShadow` is not stored; Swift derives it from `shadow` 0…100 (`Project.swift:303-307`
+/// per `docs/spec-model.md` §1.14): `opacity = 0.8k`, `blur = 12 + 48k`, `distance = 4 + 14k` for
+/// `k = shadow / 100`. `None` is no shadow, which is also what 0 means.
+///
+/// The caller draws it: the silhouette of the clip's own alpha (`ClipEffects.swift:242-268`), blacked,
+/// scaled to `opacity`, blurred, dropped by `distance`, and laid **under** the picture. Here in the
+/// effects module it is only the numbers, because a shadow needs a second copy of the stream.
+pub fn mask_shadow(mask: &ClipMask) -> Option<(f64, f64, f64)> {
+    if !mask.on {
+        return None;
+    }
+    let level = (mask.shadow? / 100.0).clamp(0.0, 1.0);
+    if level <= ZERO {
+        return None;
+    }
+    Some((0.8 * level, 12.0 + 48.0 * level, 4.0 + 14.0 * level))
 }
 
 /// The mask, as the one thing a picture graph without alpha can do with it: black left where the
@@ -188,18 +404,14 @@ fn mask_filters(mask: Option<&ClipMask>) -> String {
 /// - `keepOutside`: the same rectangle blacked instead of its surroundings.
 /// - the frame's own edge, which needs no work: the bands stop at `0`/`iw`/`ih`.
 ///
-/// What is **not** reproduced, and why:
-/// - `corners` (0…100, 100 = a circle): ffmpeg has no rounded-rectangle fill. The rectangle stays
-///   square, so a full-circle mask comes out as the square around it.
-/// - `feather` (points on a 1080 frame): softening an edge needs a per-pixel mask. `geq` could build
-///   one, but only into an alpha channel (dropped), or by blacking luma alone (which would leave
-///   the chroma of "outside" in place, so a black border would come out tinted). The edge is
-///   therefore hard.
-/// - `rotation` (degrees): a rotated rectangle is not a `drawbox`. The mask is applied as its
-///   axis-aligned bounding rectangle, so the same `width`/`height` show, unrotated.
-/// - `shadow` (`ClipMask.shadow`, and `Clip.drop_shadow` with it): a shadow is drawn *from* the
-///   picture's alpha (`ClipEffects.swift:242-268`), which this graph does not have. Nothing is
-///   emitted, rather than a shadow of the full frame.
+/// What is **not** reproduced here, and where it went instead:
+/// - `corners`, `feather` and `shadow` are [`video_chain_alpha`]'s: a distance field in the alpha
+///   plane can be rounded and soft, and a shadow is drawn from an alpha. A clip with any of them
+///   set is [`needs_alpha`], so it never reaches this function in the first place; what is left
+///   here is the plain rectangle, which over a black base looks exactly like the transparent one.
+/// - `rotation` (degrees): a rotated rectangle is not a `drawbox` — and it is not a distance field
+///   either, so it stays out of the alpha chain too. The mask is applied as its axis-aligned
+///   bounding rectangle, so the same `width`/`height` show, unrotated.
 ///
 /// Nothing here changes the frame's size or pixel format, so it cannot upset what follows it in a
 /// clip's chain.
@@ -689,8 +901,9 @@ mod tests {
     }
 
     #[test]
-    fn the_key_mapping_is_kept_for_a_graph_that_has_alpha() {
-        // threshold and feather are 0…100; `chromakey` wants 0…1.
+    fn the_key_mapping_puts_the_default_between_a_screen_and_a_subject() {
+        // threshold and feather are 0…100; `colorkey` measures a distance on its own scale, which
+        // was measured to run from 0 to about 0.87 (see `chroma_key_filters`).
         let key = ChromaKey {
             on: true,
             blue: false,
@@ -699,8 +912,27 @@ mod tests {
         };
         assert_eq!(
             chroma_key_filters(&key),
-            "chromakey=color=green:similarity=0.4000:blend=0.1000"
+            "format=rgba,colorkey=color=green:similarity=0.3400:blend=0.0200,format=yuva420p"
         );
+        // The window it opens at the default has to sit above a real screen and below a neutral
+        // subject, or the keyer eats the person along with the screen. Measured keying points, on
+        // the same scale: a green screen 0.18, pure green 0.29, grey 0.41, skin 0.56, white 0.87.
+        let similarity = key_similarity(&key);
+        let edge = similarity + key_blend(&key);
+        assert!(similarity > 0.29, "a screen would survive: {similarity}");
+        assert!(edge < 0.41, "a neutral subject would be keyed: {edge}");
+        // 0 keys nothing and 100 keys everything it can.
+        let untouched = ChromaKey {
+            threshold: 0.0,
+            ..key
+        };
+        assert_eq!(key_similarity(&untouched), 0.0);
+        let everything = ChromaKey {
+            threshold: 100.0,
+            ..key
+        };
+        assert_eq!(num(key_similarity(&everything)), "0.8500");
+        // A blue screen turns the same knob.
         let blue = ChromaKey {
             on: true,
             blue: true,
@@ -709,11 +941,145 @@ mod tests {
         };
         assert_eq!(
             chroma_key_filters(&blue),
-            "chromakey=color=blue:similarity=0.7500:blend=0.0000"
+            "format=rgba,colorkey=color=blue:similarity=0.6375:blend=0.0000,format=yuva420p"
         );
         let mut off = key;
         off.on = false;
         assert_eq!(chroma_key_filters(&off), "");
+    }
+
+    #[test]
+    fn the_alpha_chain_writes_the_key_and_the_window_into_the_plane() {
+        // The chain a caller with an alpha plane uses: the key and the mask window both land in the
+        // alpha channel, and nothing paints black over the picture.
+        let mut clip = clip(ClipKind::Video);
+        clip.green_screen = Some(ChromaKey {
+            on: true,
+            blue: false,
+            threshold: 40.0,
+            feather: 10.0,
+        });
+        clip.mask = Some(ClipMask {
+            feather: 30.0,
+            corners: 40.0,
+            ..ClipMask::default()
+        });
+        let chain = video_chain_alpha(&clip);
+        assert!(chain.contains("colorkey=color=green"), "{chain}");
+        assert!(chain.contains("geq=lum='p(X,Y)':a='"), "{chain}");
+        assert!(chain.contains("hypot("), "{chain}");
+        assert!(!chain.contains("drawbox"), "{chain}");
+        // The key needs RGB to write alpha, so it carries its own conversion in and back out; the
+        // mask that follows writes the plane it is handed.
+        assert!(chain.contains("format=rgba,"), "{chain}");
+        assert!(chain.contains(",format=yuva420p"), "{chain}");
+        // The plain chain still paints what it can, and never emits the key.
+        assert_eq!(video_chain(&clip).matches("drawbox").count(), 4);
+        assert!(!video_chain(&clip).contains("colorkey"));
+        // A mask on its own changes no format at all: the caller's `format=yuva420p` stands.
+        let mut masked = Clip::new(Uuid::new(), ClipKind::Video, 0.0, 4.0);
+        masked.mask = Some(ClipMask {
+            feather: 20.0,
+            ..ClipMask::default()
+        });
+        assert!(!video_chain_alpha(&masked).contains("format="));
+        // A clip with nothing on it gets nothing, in either chain.
+        let plain = Clip::new(Uuid::new(), ClipKind::Video, 0.0, 4.0);
+        assert_eq!(video_chain_alpha(&plain), "");
+    }
+
+    #[test]
+    fn only_effects_that_cut_alpha_ask_for_the_plane() {
+        let mut clip = clip(ClipKind::Video);
+        assert!(!needs_alpha(&clip));
+        assert!(!mask_visible(&clip));
+        // A square-cornered mask over a black base is what `drawbox` already says, so it is not a
+        // reason to build the alpha graph — but a caller layering the clip over another picture
+        // does want the window to be transparent, which is what `mask_visible` is for.
+        clip.mask = Some(ClipMask::default());
+        assert!(!needs_alpha(&clip));
+        assert!(mask_visible(&clip));
+        // A mask that covers the frame draws no window at all.
+        clip.mask = Some(ClipMask {
+            width: 1.0,
+            height: 1.0,
+            ..ClipMask::default()
+        });
+        assert!(!mask_visible(&clip));
+        // Feather, corners and shadow have no `drawbox` answer.
+        for mask in [
+            ClipMask {
+                feather: 20.0,
+                ..ClipMask::default()
+            },
+            ClipMask {
+                corners: 50.0,
+                ..ClipMask::default()
+            },
+            ClipMask {
+                shadow: Some(30.0),
+                ..ClipMask::default()
+            },
+        ] {
+            clip.mask = Some(mask);
+            assert!(needs_alpha(&clip), "{mask:?}");
+        }
+        // A mask that is switched off asks for nothing either.
+        clip.mask = Some(ClipMask {
+            on: false,
+            feather: 20.0,
+            ..ClipMask::default()
+        });
+        assert!(!needs_alpha(&clip));
+        assert!(!mask_visible(&clip));
+        // The green screen does need the plane; a title never does, whatever is set on it.
+        clip.mask = None;
+        clip.green_screen = Some(ChromaKey {
+            on: true,
+            blue: false,
+            threshold: 40.0,
+            feather: 10.0,
+        });
+        assert!(needs_alpha(&clip));
+        let mut off = clip.clone();
+        off.green_screen = Some(ChromaKey {
+            on: false,
+            ..clip.green_screen.unwrap()
+        });
+        assert!(!needs_alpha(&off));
+        let mut title = Clip::new(Uuid::new(), ClipKind::Text, 0.0, 4.0);
+        title.mask = Some(ClipMask {
+            feather: 20.0,
+            ..ClipMask::default()
+        });
+        title.green_screen = clip.green_screen;
+        assert!(!needs_alpha(&title));
+    }
+
+    #[test]
+    fn the_shadow_follows_the_design() {
+        // `docs/spec-model.md` §1.14: `opacity = 0.8k`, `blur = 12 + 48k`, `distance = 4 + 14k`.
+        let mask = ClipMask {
+            shadow: Some(60.0),
+            ..ClipMask::default()
+        };
+        let (opacity, blur, distance) = mask_shadow(&mask).expect("a shadow");
+        assert!((opacity - 0.48).abs() < 1e-9, "{opacity}");
+        assert!((blur - 40.8).abs() < 1e-9, "{blur}");
+        assert!((distance - 12.4).abs() < 1e-9, "{distance}");
+        // No shadow is no shadow: unset, zero, or a mask that is switched off.
+        assert!(mask_shadow(&ClipMask::default()).is_none());
+        assert!(mask_shadow(&ClipMask {
+            shadow: Some(0.0),
+            ..ClipMask::default()
+        })
+        .is_none());
+        assert!(mask_shadow(&ClipMask {
+            on: false,
+            shadow: Some(60.0),
+            ..ClipMask::default()
+        })
+        .is_none());
     }
 
     #[test]
@@ -970,6 +1336,41 @@ mod tests {
         }
         args.extend(
             ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from),
+        );
+        let out = Command::new(ffmpeg()).args(&args).output().ok()?;
+        if !out.status.success() {
+            eprintln!(
+                "ffmpeg refused {chain}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return None;
+        }
+        Some(out.stdout)
+    }
+
+    /// One frame of `source` through `chain`, reduced to its alpha plane, as 8-bit grey.
+    fn alpha_frame(source: &str, chain: &str) -> Option<Vec<u8>> {
+        let mut args: Vec<String> = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let graph = if chain.is_empty() {
+            "alphaextract".to_owned()
+        } else {
+            format!("{chain},alphaextract")
+        };
+        args.push("-vf".into());
+        args.push(graph);
+        args.extend(
+            ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"].map(String::from),
         );
         let out = Command::new(ffmpeg()).args(&args).output().ok()?;
         if !out.status.success() {
@@ -1272,6 +1673,87 @@ mod tests {
         // The border stays black even though the master lightness lifts every black by 25.5 — the
         // mask is painted after it.
         assert!(pixels[0] < 24 && pixels[1] < 24 && pixels[2] < 24, "{chain}");
+    }
+
+    #[test]
+    fn ffmpeg_keys_the_screen_out_of_the_alpha_plane() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the key goes unchecked");
+            return;
+        }
+        // The mapping's claim, run rather than assumed: at the default sliders a green screen is
+        // taken away and a subject that is not green is left whole. This is the check the old
+        // `similarity = threshold / 100` failed — at 0.4 it keyed the red too.
+        let mut clip = clip(ClipKind::Video);
+        clip.green_screen = Some(ChromaKey {
+            on: true,
+            blue: false,
+            threshold: 40.0,
+            feather: 10.0,
+        });
+        let chain = format!("format=yuva420p,{}", video_chain_alpha(&clip));
+        let screen = alpha_frame("color=c=0x00B140:s=64x64:duration=0.1:rate=10", &chain)
+            .expect("the screen as a frame");
+        assert!(
+            screen.iter().all(|value| *value < 8),
+            "the screen survived: {} at worst",
+            screen.iter().max().unwrap()
+        );
+        for subject in ["red", "0xD9A176", "0x808080", "white"] {
+            let source = format!("color=c={subject}:s=64x64:duration=0.1:rate=10");
+            let kept = alpha_frame(&source, &chain).expect("the subject as a frame");
+            assert!(
+                kept.iter().all(|value| *value > 247),
+                "{subject} was keyed along with the screen: {} at worst",
+                kept.iter().min().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn ffmpeg_feathers_and_rounds_the_mask_in_the_alpha_plane() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the mask's alpha goes unchecked");
+            return;
+        }
+        let (w, h) = (320usize, 180usize);
+        let mut clip = clip(ClipKind::Video);
+        // 0.6 × 0.6 centred: 64…256 across, 36…144 down. A 30-point feather is 5 px on this frame.
+        clip.mask = Some(ClipMask {
+            feather: 30.0,
+            ..ClipMask::default()
+        });
+        let chain = format!("format=yuva420p,{}", video_chain_alpha(&clip));
+        let alpha = alpha_frame(TESTCARD, &chain).expect("the masked test pattern");
+        assert_eq!(alpha.len(), w * h, "the plane changed the frame's size");
+        let at = |x: usize, y: usize| alpha[y * w + x];
+        assert_eq!(at(w / 2, h / 2), 255, "the window is not whole: {chain}");
+        assert_eq!(at(2, 2), 0, "outside the window is not transparent: {chain}");
+        // The edge is a ramp, not a step: it climbs over the feather and never goes backwards.
+        let ramp: Vec<u8> = (54..76).map(|x| at(x, h / 2)).collect();
+        assert!(
+            ramp.iter().any(|value| *value > 20 && *value < 235),
+            "no gradient across the edge: {ramp:?}"
+        );
+        assert!(
+            ramp.windows(2).all(|pair| pair[0] <= pair[1]),
+            "the edge is not monotone: {ramp:?}"
+        );
+        assert_eq!(ramp[0], 0, "{ramp:?}");
+        assert_eq!(ramp[ramp.len() - 1], 255, "{ramp:?}");
+
+        // Corners: 100 is the full circle, and the window's own corner falls outside it.
+        clip.mask = Some(ClipMask {
+            corners: 100.0,
+            ..ClipMask::default()
+        });
+        let chain = format!("format=yuva420p,{}", video_chain_alpha(&clip));
+        let alpha = alpha_frame(TESTCARD, &chain).expect("the rounded mask");
+        let at = |x: usize, y: usize| alpha[y * w + x];
+        assert_eq!(at(w / 2, h / 2), 255, "the circle's middle is not kept: {chain}");
+        assert_eq!(at(w / 2, 38), 255, "the circle is not 108 tall: {chain}");
+        assert_eq!(at(66, 38), 0, "the window's corner was not rounded off: {chain}");
+        assert_eq!(at(100, 90), 255, "the circle is not 192 wide: {chain}");
     }
 
     #[test]

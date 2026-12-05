@@ -282,6 +282,118 @@ fn ffmpeg() -> PathBuf {    if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR"
     PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" })
 }
 
+/// Whether a clip contributes a picture of its own, as opposed to a title or a solid.
+fn is_picture(clip: &crate::model::Clip) -> bool {
+    matches!(clip.kind, ClipKind::Video | ClipKind::Image)
+}
+
+/// One picture as ffmpeg has to see it: the frame it fills, its colour, its effects and its own
+/// timing — everything but where on the timeline it is dropped.
+///
+/// `alpha` switches the chain to an alpha plane: `format=yuva420p` goes on before the grade, and
+/// the clip's effects become the ones that write alpha (the green screen's key, the mask's window)
+/// rather than ones that paint over the picture. A clip with no effects comes out the same either
+/// way, which is why the plain graph can stay exactly as it was.
+fn picture_chain(
+    input: &Input,
+    index: usize,
+    clip: &crate::model::Clip,
+    geometry: &str,
+    fps: f64,
+    alpha: bool,
+    // Whether the sequence is HDR, which decides if the source needs a tone map first.
+    hdr: bool,
+) -> String {
+    let fade_out_start = (input.duration - input.fade_out).max(0.0);
+    let mut chain = format!("[{index}:v]{geometry},setsar=1,fps={fps:.6}");
+    if alpha {
+        // The plane has to exist before anything writes into it.
+        chain.push_str(",format=yuva420p");
+    }
+    // Colour first, on the full-resolution picture, then timing. HDR sources are tone mapped into
+    // the sequence's space before the grade, its levels and any look (a built-in one or a .cube).
+    let colour = crate::engine::grade::picture_chain(
+        input.grade.as_ref(),
+        input.levels.as_ref(),
+        hdr,
+        hdr,
+    );
+    if !colour.is_empty() {
+        chain.push(',');
+        chain.push_str(&colour);
+    }
+    // The clip's own effects come after the grade: a mask has to keep its black edges even if the
+    // grade lifts the shadows.
+    let effects = if alpha {
+        crate::engine::effects::video_chain_alpha(clip)
+    } else {
+        crate::engine::effects::video_chain(clip)
+    };
+    if !effects.is_empty() {
+        chain.push(',');
+        chain.push_str(&effects);
+    }
+    if (input.speed - 1.0).abs() > 1e-6 {
+        // Faster means fewer output frames for the same source: divide the timestamps.
+        chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
+    } else {
+        chain.push_str(",setpts=PTS-STARTPTS");
+    }
+    chain.push_str(&format!(",trim=0:{:.6}", input.duration));
+    if input.fade_in > 0.0 {
+        chain.push_str(&format!(",fade=t=in:st=0:d={:.6}", input.fade_in));
+    }
+    if input.fade_out > 0.0 {
+        chain.push_str(&format!(
+            ",fade=t=out:st={fade_out_start:.6}:d={:.6}",
+            input.fade_out
+        ));
+    }
+    chain
+}
+
+/// Draws a clip's drop shadow from its own alpha: the silhouette blacked, scaled to `opacity`,
+/// blurred, dropped down and to the right, and laid **under** the picture.
+///
+/// `source` is the label the picture ended on, `label` what this produces. Both copies come from one
+/// `split`, so they keep the picture's own place on the timeline. The numbers are
+/// [`crate::engine::effects::mask_shadow`]'s: a shadow needed the alpha plane to exist, which is why
+/// this only runs on the alpha path.
+fn add_shadow(
+    graph: &mut Vec<String>,
+    source: &str,
+    label: &str,
+    shadow: (f64, f64, f64),
+    width: u32,
+    height: u32,
+) {
+    let (opacity, blur, distance) = shadow;
+    // `blur` and `distance` are points on a 1080-pixel frame. A Gaussian with sigma = blur / 2 has
+    // about the visible spread of a blur of `blur`; the drop is rounded to the even pixels a 4:2:0
+    // frame can pad by.
+    let scale = f64::from(height.max(1)) / 1080.0;
+    let sigma = (blur * scale * 0.5).max(0.1);
+    let drop = ((distance * scale).round().max(0.0) as u32) & !1;
+    graph.push(format!("[{source}]split[{label}fg][{label}cut]"));
+    let mut shadowed = format!(
+        "[{label}cut]format=rgba,colorchannelmixer=rr=0:gg=0:bb=0:aa={opacity:.4},\
+gblur=sigma={sigma:.4},format=yuva420p"
+    );
+    if drop > 0 {
+        // Padding shifts the silhouette down and right; the crop takes the frame back, so what left
+        // the picture is cut off at its edge.
+        shadowed.push_str(&format!(
+            ",pad={}:{}:{drop}:{drop}:color=black@0.0,crop={width}:{height}:0:0",
+            width + drop,
+            height + drop
+        ));
+    }
+    shadowed.push_str(&format!("[{label}drop]"));
+    graph.push(shadowed);
+    graph.push(format!("[{label}drop][{label}fg]overlay=0:0:format=auto[{label}]"));
+}
+
+
 /// Builds the ffmpeg command for `project`.
 ///
 /// The picture clips are joined in timeline order, so gaps between them close up; that is what
@@ -326,7 +438,16 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             (is_layer_kind || above_bottom) && in_range(clip.start, clip.end())
         })
         .collect();
-    layers.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // Layers are drawn bottom track first, then up, and in time order inside a track: that is the
+    // order that makes an overlapping layer cover the one under it rather than the other way round.
+    let rank = |clip: &crate::model::Clip| {
+        project
+            .video_tracks
+            .iter()
+            .position(|track| track.id == clip.track_id)
+            .unwrap_or(0)
+    };
+    layers.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.start.total_cmp(&b.start)));
 
     let mut sounds: Vec<&crate::model::Clip> = project
         .clips
@@ -339,7 +460,9 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         return Err(ExportError::Empty);
     }
 
-    // Every input in one list, so the filter graph can name them by index.
+    // Every input in one list, so the filter graph can name them by index. The bottom track's
+    // pictures come first, then the sound, then the pictures that sit above them — appending the
+    // upper ones last keeps the indices of the first two groups what they always were.
     let mut inputs: Vec<Input> = Vec::new();
     for clip in &pictures {
         let asset = clip
@@ -368,6 +491,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             sound_effects: crate::engine::effects::audio_chain(clip),
         });
     }
+    let picture_inputs = inputs.len();
     for clip in &sounds {
         let asset = clip
             .asset_id
@@ -393,6 +517,49 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             sound_effects: crate::engine::effects::audio_chain(clip),
         });
     }
+    let sound_inputs = inputs.len() - picture_inputs;
+
+    // A picture on a track above the bottom one is an input as well, drawn over the base instead of
+    // joined into it. It has to be collected here, with the others: the command line names every
+    // file before the graph is built, and a layer whose input was added afterwards names a file the
+    // command line never opened.
+    let mut upper: Vec<(&crate::model::Clip, usize)> = Vec::new();
+    for clip in layers.iter().filter(|clip| is_picture(clip)) {
+        let Some(asset) = clip.asset_id.and_then(|id| project.asset(id)) else {
+            continue;
+        };
+        let path = PathBuf::from(asset.url());
+        if !path.exists() {
+            continue;
+        }
+        let (source_start, duration) = clip_within(clip, from, to);
+        upper.push((clip, inputs.len()));
+        inputs.push(Input {
+            path,
+            source_start,
+            duration,
+            speed: clip.speed.max(0.01),
+            gain_db: clip.gain_db,
+            fade_in: clip.fade_in.min(duration),
+            fade_out: clip.fade_out.min(duration),
+            video: true,
+            grade: clip.grade.clone(),
+            levels: clip.levels,
+            effects: crate::engine::effects::video_chain(clip),
+            sound_effects: crate::engine::effects::audio_chain(clip),
+        });
+    }
+
+    // Whether the picture needs an alpha plane at all. A green screen, a feathered or rounded mask
+    // or a mask shadow can only land there; a mask on a clip that lies *over* another picture needs
+    // one too, or the black outside its window would cover the track below instead of showing it.
+    // Everything else keeps the plain graph, byte for byte.
+    let alpha_for = |clip: &crate::model::Clip, overlay: bool| {
+        crate::engine::effects::needs_alpha(clip)
+            || (overlay && crate::engine::effects::mask_visible(clip))
+    };
+    let bottom_alpha = pictures.iter().any(|clip| alpha_for(clip, false));
+    let alpha = bottom_alpha || upper.iter().any(|(clip, _)| alpha_for(clip, true));
 
     let width = settings.width & !1;
     let height = settings.height & !1;
@@ -417,106 +584,131 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
     // where it starts and faded, then mixed.
     let mut graph: Vec<String> = Vec::new();
     let mut aux_files: Vec<(PathBuf, String)> = Vec::new();
-    let mut picture_labels: Vec<String> = Vec::new();
-    for (index, input) in inputs.iter().enumerate() {
-        if !input.video {
-            continue;
-        }
-        let fade_out_start = (input.duration - input.fade_out).max(0.0);
-        // The picture is normalised to the output frame. The original shape keeps the whole frame
-        // and letterboxes it; any other shape fills the frame and crops, with `reframe` choosing
-        // which part of the picture survives. (`docs/spec-engine.md` §3.4.)
-        let geometry = match settings.shape {
-            Shape::Original => format!(
-                "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
+    // The picture is normalised to the output frame. The original shape keeps the whole frame and
+    // letterboxes it; any other shape fills the frame and crops, with `reframe` choosing which part
+    // of the picture survives. (`docs/spec-engine.md` §3.4.)
+    let geometry = match settings.shape {
+        Shape::Original => format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
 pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-            ),
-            _ => {
-                let (rx, ry) = (
-                    settings.reframe.0.clamp(0.0, 1.0),
-                    settings.reframe.1.clamp(0.0, 1.0),
-                );
-                format!(
-                    "scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,\
+        ),
+        _ => {
+            let (rx, ry) = (
+                settings.reframe.0.clamp(0.0, 1.0),
+                settings.reframe.1.clamp(0.0, 1.0),
+            );
+            format!(
+                "scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,\
 crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
-                )
-            }
-        };
-        let mut chain = format!("[{index}:v]{geometry},setsar=1,fps={fps:.6}");
-        // Colour first, on the full-resolution picture, then timing.
-        let colour = crate::engine::grade::full_chain(input.grade.as_ref(), input.levels.as_ref());
-        if !colour.is_empty() {
-            chain.push(',');
-            chain.push_str(&colour);
+            )
         }
-        // The clip's own effects come after the grade: a mask has to keep its black edges even if
-        // the grade lifts the shadows.
-        if !input.effects.is_empty() {
-            chain.push(',');
-            chain.push_str(&input.effects);
-        }
-        if (input.speed - 1.0).abs() > 1e-6 {
-            // Faster means fewer output frames for the same source: divide the timestamps.
-            chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
-        } else {
-            chain.push_str(",setpts=PTS-STARTPTS");
-        }
-        chain.push_str(&format!(",trim=0:{:.6}", input.duration));
-        if input.fade_in > 0.0 {
-            chain.push_str(&format!(",fade=t=in:st=0:d={:.6}", input.fade_in));
-        }
-        if input.fade_out > 0.0 {
-            chain.push_str(&format!(
-                ",fade=t=out:st={fade_out_start:.6}:d={:.6}",
-                input.fade_out
-            ));
-        }
+    };
+    let mut picture_labels: Vec<String> = Vec::new();
+    for (index, clip) in pictures.iter().enumerate() {
+        let input = &inputs[index];
+        // Over a base built from overlays every picture carries the alpha plane, so that the
+        // incoming clip's transition ramp and the overlays themselves have a plane to work on; an
+        // opaque clip's alpha is simply 255 all through.
+        let alpha_clip = bottom_alpha;
+        let chain = picture_chain(input, index, clip, &geometry, fps, alpha_clip, project.is_hdr());
         let label = format!("v{index}");
-        chain.push_str(&format!("[{label}]"));
-        graph.push(chain);
+        let shadow = clip
+            .mask
+            .as_ref()
+            .and_then(crate::engine::effects::mask_shadow);
+        match shadow {
+            Some(shadow) if alpha_clip => {
+                graph.push(format!("{chain}[s{index}]"));
+                add_shadow(&mut graph, &format!("s{index}"), &label, shadow, width, height);
+            }
+            _ => graph.push(format!("{chain}[{label}]")),
+        }
         picture_labels.push(label);
     }
     if !picture_labels.is_empty() {
-        // Joining needs one input. Two or more are stitched: with a transition they cross-fade
-        // over it, without one they meet at a cut.
-        if picture_labels.len() == 1 {
-            graph.push(format!("[{}]null[vbase]", picture_labels[0]));
-        } else {
-            let mut acc = picture_labels[0].clone();
-            let mut acc_duration = pictures[0].duration;
-            for (index, clip) in pictures.iter().enumerate().skip(1) {
-                let out = format!("x{index}");
-                let transition = clip.transition_in.map(|transition| {
-                    // A transition may not eat more than half of either clip.
+        if bottom_alpha {
+            // The base is a black canvas and every clip is dropped on it where it starts. That is
+            // what lets a keyed or feathered clip show what is underneath instead of its screen or
+            // its black border; `xfade`, which has no alpha plane to work with at all, gives way to
+            // an alpha ramp on the incoming clip (a cross-fade either way).
+            graph.push(format!(
+                "color=c=black:s={width}x{height}:r={fps:.6}:d={total:.6}[vb0]",
+                total = to - from
+            ));
+            let mut acc = "vb0".to_string();
+            let mut cursor = 0.0_f64;
+            let mut previous = 0.0_f64;
+            for (index, clip) in pictures.iter().enumerate() {
+                let played = inputs[index].duration;
+                // A transition may not eat more than half of either clip.
+                let transition = clip.transition_in.map_or(0.0, |transition| {
                     transition
                         .duration
-                        .clamp(0.0, (acc_duration * 0.5).min(clip.duration * 0.5))
+                        .clamp(0.0, (previous * 0.5).min(played * 0.5))
                 });
-                match transition {
-                    Some(duration) if duration > 1e-6 => {
-                        let kind = match clip.transition_in.map(|t| t.kind) {
-                            Some(crate::model::TransitionKind::DipToBlack) => "fadeblack",
-                            Some(crate::model::TransitionKind::Wipe) => "wipeleft",
-                            _ => "fade",
-                        };
-                        let offset = (acc_duration - duration).max(0.0);
-                        graph.push(format!(
-                            "[{acc}][{}]xfade=transition={kind}:duration={duration:.6}:offset={offset:.6}[{out}]",
-                            picture_labels[index]
-                        ));
-                        acc_duration = acc_duration + clip.duration - duration;
-                    }
-                    _ => {
-                        graph.push(format!(
-                            "[{acc}][{}]concat=n=2:v=1:a=0[{out}]",
-                            picture_labels[index]
-                        ));
-                        acc_duration += clip.duration;
-                    }
+                let start = (cursor - transition).max(0.0);
+                let end = start + played;
+                let mut placed = picture_labels[index].clone();
+                if transition > 1e-6 {
+                    graph.push(format!(
+                        "[{placed}]fade=t=in:st=0:d={transition:.6}:alpha=1[t{index}]"
+                    ));
+                    placed = format!("t{index}");
                 }
-                acc = out;
+                graph.push(format!(
+                    "[{placed}]setpts=PTS+{start:.6}/TB[p{index}]"
+                ));
+                graph.push(format!(
+                    "[{acc}][p{index}]overlay=0:0:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vb{}]",
+                    index + 1
+                ));
+                acc = format!("vb{}", index + 1);
+                cursor = start + played;
+                previous = played;
             }
             graph.push(format!("[{acc}]null[vbase]"));
+        } else {
+            // Joining needs one input. Two or more are stitched: with a transition they cross-fade
+            // over it, without one they meet at a cut.
+            if picture_labels.len() == 1 {
+                graph.push(format!("[{}]null[vbase]", picture_labels[0]));
+            } else {
+                let mut acc = picture_labels[0].clone();
+                let mut acc_duration = pictures[0].duration;
+                for (index, clip) in pictures.iter().enumerate().skip(1) {
+                    let out = format!("x{index}");
+                    let transition = clip.transition_in.map(|transition| {
+                        // A transition may not eat more than half of either clip.
+                        transition
+                            .duration
+                            .clamp(0.0, (acc_duration * 0.5).min(clip.duration * 0.5))
+                    });
+                    match transition {
+                        Some(duration) if duration > 1e-6 => {
+                            let kind = match clip.transition_in.map(|t| t.kind) {
+                                Some(crate::model::TransitionKind::DipToBlack) => "fadeblack",
+                                Some(crate::model::TransitionKind::Wipe) => "wipeleft",
+                                _ => "fade",
+                            };
+                            let offset = (acc_duration - duration).max(0.0);
+                            graph.push(format!(
+                                "[{acc}][{}]xfade=transition={kind}:duration={duration:.6}:offset={offset:.6}[{out}]",
+                                picture_labels[index]
+                            ));
+                            acc_duration = acc_duration + clip.duration - duration;
+                        }
+                        _ => {
+                            graph.push(format!(
+                                "[{acc}][{}]concat=n=2:v=1:a=0[{out}]",
+                                picture_labels[index]
+                            ));
+                            acc_duration += clip.duration;
+                        }
+                    }
+                    acc = out;
+                }
+                graph.push(format!("[{acc}]null[vbase]"));
+            }
         }
     }
 
@@ -581,39 +773,50 @@ x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                 (clip.color.b * 255.0).round() as u8,
                 to - from
             ),
-            // A picture on an upper track is drawn over the base where it sits.
+            // A picture on an upper track is drawn over the base where it sits. Its input was
+            // collected with the others, before the command line was written.
             _ => {
-                let Some(asset) = clip.asset_id.and_then(|id| project.asset(id)) else {
+                let Some((_, input_index)) = upper.iter().find(|(other, _)| other.id == clip.id)
+                else {
                     continue;
                 };
-                let path = PathBuf::from(asset.url());
-                if !path.exists() {
-                    continue;
-                }
-                // Extra inputs are appended after the picture and sound ones.
-                let input_index = inputs.len();
-                inputs.push(Input {
-                    path,
-                    source_start: clip.source_start,
-                    duration: clip.duration,
-                    speed: clip.speed.max(0.01),
-                    gain_db: clip.gain_db,
-                    fade_in: clip.fade_in,
-                    fade_out: clip.fade_out,
-                    video: true,
-                    grade: clip.grade.clone(),
-                    levels: clip.levels,
-                    effects: crate::engine::effects::video_chain(clip),
-                    sound_effects: crate::engine::effects::audio_chain(clip),
-                });
+                let input_index = *input_index;
+                let input = &inputs[input_index];
+                // Its mask goes into alpha even when it is a plain rectangle: over another picture,
+                // "black outside the window" would hide the track below rather than show it.
+                let alpha_clip = alpha_for(clip, true);
+                let chain = picture_chain(
+                    input,
+                    input_index,
+                    clip,
+                    &format!(
+                        "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
+pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+                    ),
+                    fps,
+                    alpha_clip,
+                    project.is_hdr(),
+                );
+                let shadow = clip
+                    .mask
+                    .as_ref()
+                    .and_then(crate::engine::effects::mask_shadow);
+                let placed = match shadow {
+                    Some(shadow) if alpha_clip => {
+                        graph.push(format!("{chain}[s{index}]"));
+                        add_shadow(&mut graph, &format!("s{index}"), &label, shadow, width, height);
+                        label.clone()
+                    }
+                    _ => {
+                        graph.push(format!("{chain}[{label}]"));
+                        label.clone()
+                    }
+                };
                 graph.push(format!(
-                    "[{input_index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:\
-flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.6},\
-setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
+                    "[{placed}]setpts=PTS+{start:.6}/TB[{label}at]"
                 ));
-                // Already pushed, so the overlay below names it.
                 graph.push(format!(
-                    "[{top}][{label}]overlay=0:0:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vtop{index}]"
+                    "[{top}][{label}at]overlay=0:0:format=auto:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vtop{index}]"
                 ));
                 top = format!("vtop{index}");
                 continue;
@@ -686,24 +889,24 @@ setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
     }
 
     if !picture_labels.is_empty() || !layers.is_empty() {
+        // The alpha plane has done its work by the time the picture is finished: everything under
+        // it has been composited, so the last step is the format the encoder writes. A project with
+        // no use for alpha keeps the plain `null` it always had.
+        let flatten = if alpha { "format=yuv420p" } else { "null" };
         if caption_filters.is_empty() {
-            graph.push(format!("[{top}]null[v]"));
+            graph.push(format!("[{top}]{flatten}[v]"));
         } else {
-            graph.push(format!("[{top}]{}[v]", caption_filters.join(",")));
+            graph.push(format!(
+                "[{top}]{flatten},{}[v]",
+                caption_filters.join(",")
+            ));
         }
     }
 
     let mut sound_labels: Vec<String> = Vec::new();
-    for (index, input) in inputs.iter().enumerate() {
-        if input.video {
-            continue;
-        }
+    for index in picture_inputs..picture_inputs + sound_inputs {
+        let input = &inputs[index];
         let tempo = atempo_chain(input.speed);
-        let effect = if input.sound_effects.is_empty() {
-            String::new()
-        } else {
-            format!("{},", input.sound_effects)
-        };
         // tempo drops about 15 ms at its tail each time it is used (SoundTouch's flush), so the
         // chain is padded back to the exact length before it is trimmed.
         let chain = format!(
@@ -1011,5 +1214,128 @@ mod tests {
         assert!(command.contains("aac"));
         assert!(command.contains(&here.to_string_lossy().to_string()));
         let _ = path;
+    }
+
+    /// The shape a keyed overlay makes: a picture on the bottom track, a green-screen picture on the
+    /// track above it, and the bottom picture's sound. Both assets point at this test binary, which
+    /// exists, so planning gets as far as the graph.
+    fn project_with_a_green_screen_overlay() -> Project {
+        let here = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let mut project = Project::default();
+        let asset = MediaAsset {
+            id: Uuid::new(),
+            path: here,
+            relative_path: None,
+            playable_path: None,
+            name: "clip".into(),
+            kind: MediaKind::Video,
+            duration: 4.0,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: true,
+            bookmark: None,
+        };
+        let bottom = project.video_tracks[0].id;
+        let mut under = Clip::new(bottom, ClipKind::Video, 0.0, 4.0);
+        under.asset_id = Some(asset.id);
+        project.clips.push(under);
+        let above = project.video_tracks[1].id;
+        let mut over = Clip::new(above, ClipKind::Video, 0.0, 2.0);
+        over.asset_id = Some(asset.id);
+        over.green_screen = Some(crate::model::ChromaKey {
+            on: true,
+            blue: false,
+            threshold: 40.0,
+            feather: 10.0,
+        });
+        project.clips.push(over);
+        project.assets.push(asset);
+        project
+    }
+
+    #[test]
+    fn a_project_with_no_alpha_effects_keeps_the_plain_graph() {
+        // The regression baseline, at the level of the command: a project that has no use for alpha
+        // gets exactly the graph it always did — no plane, no overlay, no flattening.
+        let (mut project, _) = project_with_one_shot();
+        project.assets[0].path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let settings = Settings::for_project(&project, "out.mp4");
+        let command = plan(&project, &settings).expect("a plan").command();
+        for absent in ["yuva420p", "colorkey", "geq", "gblur", "overlay", "format=yuv420p[v]"] {
+            assert!(!command.contains(absent), "{absent} in {command}");
+        }
+        assert!(command.contains("[v0]null[vbase]"), "{command}");
+        assert!(command.contains("[vbase]null[v]"), "{command}");
+        assert!(command.contains("-pix_fmt yuv420p"), "{command}");
+    }
+
+    #[test]
+    fn a_green_screen_is_composited_over_the_track_below() {
+        let project = project_with_a_green_screen_overlay();
+        let settings = Settings::for_project(&project, "out.mp4");
+        let plan = plan(&project, &settings).expect("a plan");
+        let command = plan.command();
+        // The keying clip carries the plane and the key, and is laid over the picture with an
+        // overlay that reads alpha; the flattened result is what the encoder gets.
+        assert!(command.contains("format=yuva420p"), "{command}");
+        assert!(command.contains("colorkey=color=green"), "{command}");
+        assert!(
+            command.contains("overlay=0:0:format=auto:eof_action=pass"),
+            "{command}"
+        );
+        assert!(command.contains("format=yuv420p[v]"), "{command}");
+        // Both pictures are opened before the graph names them: the upper track's clip used to be
+        // added to the input list after the command line had already been written.
+        assert_eq!(command.matches(" -i ").count(), 2, "{command}");
+        // One input per file, and the graph names those two.
+        assert!(!command.contains("[2:v]"), "{command}");
+    }
+
+    #[test]
+    fn a_feathered_mask_builds_the_alpha_base() {
+        // A bottom-track clip with a feathered mask: the track is laid on a black canvas with one
+        // overlay per clip, so what the mask drops is transparent instead of painted black.
+        let (mut project, _) = project_with_one_shot();
+        project.assets[0].path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut mask = crate::model::ClipMask::default();
+        mask.feather = 30.0;
+        project.clips[0].mask = Some(mask);
+        let settings = Settings::for_project(&project, "out.mp4");
+        let command = plan(&project, &settings).expect("a plan").command();
+        assert!(command.contains("color=c=black"), "{command}");
+        assert!(command.contains("geq=lum='p(X,Y)':a='"), "{command}");
+        assert!(!command.contains("drawbox"), "{command}");
+        assert!(command.contains("[vb0][p0]overlay"), "{command}");
+        assert!(command.contains("format=yuv420p[v]"), "{command}");
+    }
+
+    #[test]
+    fn a_mask_shadow_is_drawn_from_the_clips_own_alpha() {
+        let (mut project, _) = project_with_one_shot();
+        project.assets[0].path = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut mask = crate::model::ClipMask::default();
+        mask.shadow = Some(60.0);
+        project.clips[0].mask = Some(mask);
+        let settings = Settings::for_project(&project, "out.mp4");
+        let command = plan(&project, &settings).expect("a plan").command();
+        assert!(command.contains("split[v0fg][v0cut]"), "{command}");
+        assert!(
+            command.contains("colorchannelmixer=rr=0:gg=0:bb=0:aa=0.4800"),
+            "{command}"
+        );
+        assert!(command.contains("gblur=sigma="), "{command}");
+        // 12.4 points on a 1080 frame at 1080: a drop of 12 pixels, padded and cropped back.
+        assert!(command.contains("pad=1932:1092:12:12"), "{command}");
+        assert!(command.contains("[v0drop][v0fg]overlay"), "{command}");
     }
 }

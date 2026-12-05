@@ -200,6 +200,15 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
 
+    // `--fcpxml <file>`: write the edit as an FCPXML document, for finishing in Final Cut Pro.
+    if let Some(path) = value_of("--fcpxml") {
+        match engine::fcpxml::write(&editor.project, std::path::Path::new(&path)) {
+            Ok(()) => println!("wrote {path}"),
+            Err(error) => eprintln!("cannot write the FCPXML: {error}"),
+        }
+        return Ok(());
+    }
+
     // `--export <file>`: write the edit with ffmpeg, no window involved.
     if let Some(path) = value_of("--export") {
         let mut settings = engine::Settings::for_project(&editor.project, &path);

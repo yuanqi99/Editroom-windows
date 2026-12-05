@@ -10,6 +10,7 @@ pub mod captions;
 pub mod clock;
 pub mod effects;
 pub mod export;
+pub mod fcpxml;
 pub mod frame;
 pub mod grade;
 pub mod peaks;

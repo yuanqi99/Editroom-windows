@@ -32,8 +32,21 @@
 //! - `shadows_level`/`midtones_level`/`highlights_level` are −100…100 (`:23-26`) and become
 //!   `clamp(level) / 100 * 0.2` added to all three channels of their range (`:68`, used at
 //!   `:350-352`).
+//!
+//! Two more things live here, because both are colour and both belong in the same place in the
+//! exporter's picture chain:
+//!
+//! - **HDR → SDR** ([`hdr_to_sdr`]). A HDR project's source is HLG or PQ; an SDR deliverable needs
+//!   it tone-mapped down. The conversion goes *before* the grade, on the full-resolution picture
+//!   right after `scale`/`pad`, so the sliders work on the picture as it will be delivered.
+//! - **`.cube` looks** ([`lut_chain`]). `ColorGrade.look` is normally the name of one of the
+//!   built-in looks, which are rebuilt here as filters; when it names a `.cube` file instead, or
+//!   one of the LUTs this crate ships, the look is a `lut3d` at the look's own place in the chain
+//!   — inside [`filter_chain`], blended by `look_intensity` the same way a built-in look is.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::model::{ColorGrade, LevelsAdjust, WheelPoint};
 
@@ -122,6 +135,181 @@ pub fn full_chain(grade: Option<&ColorGrade>, levels: Option<&LevelsAdjust>) -> 
     let grade = grade.map(filter_chain).unwrap_or_default();
     let levels = levels.map(levels_chain).unwrap_or_default();
     join(&[grade, levels])
+}
+
+/// Everything the exporter's picture chain needs before the clip's own effects: the HDR
+/// conversion first, then the grade.
+///
+/// This is the one call the exporter makes. Its place is exactly where `full_chain` stands today —
+/// after `scale`/`pad`/`setsar`/`fps`, before `effects` — because the tone map has to run on the
+/// full-resolution picture and the sliders have to run on the picture that will be delivered.
+/// Handing over an HDR source while the project is SDR is the only case that adds anything.
+pub fn picture_chain(
+    grade: Option<&ColorGrade>,
+    levels: Option<&LevelsAdjust>,
+    src_is_hdr: bool,
+    target_is_hdr: bool,
+) -> String {
+    join(&[
+        hdr_to_sdr(src_is_hdr, target_is_hdr),
+        full_chain(grade, levels),
+    ])
+}
+
+// ---- HDR ------------------------------------------------------------------------------------
+
+/// One way of getting an HDR picture down to SDR, in the order this file prefers them.
+///
+/// `zscale` is the good one: it decodes the transfer function into linear light, `tonemap=hable`
+/// rolls the highlights off instead of clipping them, and the second `zscale` lands the result in
+/// Rec. 709 so the encoder tags the file `color_transfer=bt709`. The two below it are stopgaps for
+/// ffmpeg builds without libzimg; [`tone_path`] finds out which of them a machine can actually run
+/// by running them, because a build can list a filter it cannot use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TonePath {
+    /// `zscale` → `tonemap=hable` → `zscale` → `format=yuv420p`.
+    Zscale,
+    /// `colorspace` on its own: primaries and transfer come out right, highlights clip.
+    Colorspace,
+    /// `tonemap` on its own: the curve runs but nothing decodes to linear light first, so the
+    /// picture comes out darker than it should. Only reached when the other two are missing.
+    Tonemap,
+    /// Nothing this file can use, so the picture goes out as it is.
+    None,
+}
+
+impl TonePath {
+    /// Every path that emits something, best first.
+    pub const ALL: [TonePath; 3] = [TonePath::Zscale, TonePath::Colorspace, TonePath::Tonemap];
+
+    /// The filters this path adds, or `""` for [`TonePath::None`].
+    pub fn chain(self) -> &'static str {
+        match self {
+            // HLG and PQ both decode through `linear`; `npl=100` is the SDR white the tone mapper
+            // aims at. This is the chain `docs/spec-engine.md` names for the conversion.
+            TonePath::Zscale => concat!(
+                "zscale=t=linear:npl=100,tonemap=hable,",
+                "zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
+            ),
+            TonePath::Colorspace => "colorspace=all=bt709:iall=bt2020:fast=0,format=yuv420p",
+            TonePath::Tonemap => "format=gbrpf32le,tonemap=hable,format=yuv420p",
+            TonePath::None => "",
+        }
+    }
+
+    /// What this path does and does not do, for the ribbon's log line.
+    pub fn note(self) -> &'static str {
+        match self {
+            TonePath::Zscale => "HDR to SDR through zscale and a Hable tone map",
+            TonePath::Colorspace => {
+                "no zscale in this ffmpeg: colorspace converts the primaries but cannot roll \
+                 highlights off, so they clip"
+            }
+            TonePath::Tonemap => {
+                "no zscale or colorspace in this ffmpeg: tonemap alone cannot decode the transfer \
+                 curve, so the picture comes out dark"
+            }
+            TonePath::None => {
+                "no zscale, colorspace or tonemap in this ffmpeg: the HDR picture goes out \
+                 unchanged"
+            }
+        }
+    }
+}
+
+/// The HDR step of the picture chain, or `""` when no conversion is needed.
+///
+/// `src_is_hdr` is what the source file is; `target_is_hdr` is what the export is
+/// (`Project::is_hdr()`). An SDR source needs nothing, and a HDR delivery keeps its HDR, so the
+/// only case with an answer is a HDR source going to an SDR file.
+///
+/// Never returns a chain ffmpeg would refuse: [`tone_path`] only offers a filter it has just run.
+pub fn hdr_to_sdr(src_is_hdr: bool, target_is_hdr: bool) -> String {
+    hdr_to_sdr_with(tone_path(), src_is_hdr, target_is_hdr)
+}
+
+/// [`hdr_to_sdr`] with the path chosen by the caller, so a test can pin one down.
+pub fn hdr_to_sdr_with(path: TonePath, src_is_hdr: bool, target_is_hdr: bool) -> String {
+    if !src_is_hdr || target_is_hdr {
+        return String::new();
+    }
+    path.chain().to_string()
+}
+
+/// Which conversion this machine's ffmpeg can run, measured once per process.
+///
+/// The filter list is not enough: a build can register `zscale` without a working libzimg, and
+/// zimg itself refuses a graph it has no path through. So each candidate is run, in order, over a
+/// tiny HDR frame, and the first one that comes back clean wins. Nothing is probed until an export
+/// actually has a HDR source going to an SDR file.
+pub fn tone_path() -> TonePath {
+    static PROBED: OnceLock<TonePath> = OnceLock::new();
+    *PROBED.get_or_init(|| {
+        let found = TonePath::ALL
+            .into_iter()
+            .find(|path| chain_runs(path.chain()));
+        if let Some(path) = found {
+            return path;
+        }
+        eprintln!("editroom: {}", TonePath::None.note());
+        TonePath::None
+    })
+}
+
+/// A grey frame wearing BT.2020/HLG tags: `setparams` only relabels, so building the probe needs
+/// no part of the machinery being probed.
+const PROBE_SOURCE: &str = "color=c=0x808080:s=8x8:d=0.04:r=1";
+const PROBE_TAGS: &str = concat!(
+    "format=yuv420p10le,",
+    "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+);
+
+/// Whether ffmpeg takes this chain all the way to a decoded frame.
+fn chain_runs(chain: &str) -> bool {
+    if chain.is_empty() {
+        return false;
+    }
+    let probe = format!("{PROBE_TAGS},{chain}");
+    Command::new(ffmpeg_bin())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "quiet",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            PROBE_SOURCE,
+            "-vf",
+            &probe,
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// Where ffmpeg lives, the rule `frame.rs` uses.
+fn ffmpeg_bin() -> PathBuf {
+    if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR") {
+        let candidate = Path::new(&dir).join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    })
 }
 
 /// Swift's `GradeRecipe` (`ColorGrade.swift:86-98`) narrowed to what ffmpeg filters can do, in the
@@ -309,23 +497,134 @@ fn saturation(recipe: &Recipe) -> String {
     }
 }
 
-/// The filters for a look: the built-in ones are fixed recipes in `BuiltInLook.all`
-/// (`ColorGrade.swift:126-140`), not LUT files, so they need no file at all. A name that is not one
-/// of those is read as a `.cube` path the way Swift does at `:344-347`; with no such file there to
-/// read, the look is dropped and the rest of the grade stands.
+/// The filters for a look: a `.cube` when the name points at one, otherwise one of the built-in
+/// recipes from `BuiltInLook.all` (`ColorGrade.swift:126-140`).
+///
+/// A name that is not a built-in is read as a `.cube` path the way Swift does at `:344-347`. A
+/// `.cube` that is not on disk falls back to the built-in look of the same name, so a project that
+/// says `Mono.cube` still comes out grey; with no such look either, the look is dropped and the
+/// rest of the grade stands.
 fn look_filters(look: &str) -> Option<String> {
-    if let Some(recipe) = look_recipe(look) {
-        let chain = recipe_chain(&recipe);
-        return (!chain.is_empty()).then_some(chain);
+    if let Some(chain) = lut_chain(look) {
+        return Some(chain);
     }
-    // Trilinear, like `CubeLUT.sample` (`ColorGrade.swift:291-312`) rather than the usual
-    // tetrahedral, so the file reads the same way it did under Core Image.
-    let path = Path::new(look);
-    if !look.ends_with(".cube") || look.contains('\'') || !path.is_file() {
+    let name = cube_stem(look).unwrap_or(look);
+    let recipe = look_recipe(name)?;
+    let chain = recipe_chain(&recipe);
+    (!chain.is_empty()).then_some(chain)
+}
+
+// ---- .cube looks ----------------------------------------------------------------------------
+
+/// The `.cube` files that ship with the editor, keyed by the name a look calls them by.
+///
+/// The text is compiled in (`include_str!`), so an installed editor needs no `assets/` folder;
+/// `lut3d` can only read a path, so [`lut_dir`] writes the three out once, on first use. The files
+/// in `assets/luts/` are the same bytes, for anyone who wants to look at them or hand them to
+/// ffmpeg on the command line — a test keeps the two from drifting.
+const BUNDLED_LUTS: &[(&str, &str)] = &[
+    (
+        "warm-print",
+        include_str!("../../assets/luts/warm-print.cube"),
+    ),
+    (
+        "mono-noir",
+        include_str!("../../assets/luts/mono-noir.cube"),
+    ),
+    (
+        "teal-orange",
+        include_str!("../../assets/luts/teal-orange.cube"),
+    ),
+];
+
+/// The `lut3d` filter for a look that names a `.cube`, or `None` when it names no such thing.
+///
+/// `ColorGrade.look` is a look's name (`ColorGrade.swift:127-140`); anything ending in `.cube` is
+/// a path (`:344-347`). Both forms are read here: a path that is really on disk is used as it is,
+/// and a name matching one of [`BUNDLED_LUTS`] is served from the copy in the binary, so a project
+/// does not have to carry its looks around. The path is escaped for ffmpeg's filter parser — its
+/// own quoting rules treat a Windows `\` and `:` as syntax, so an unescaped `D:\…` breaks the
+/// graph.
+pub fn lut_chain(look: &str) -> Option<String> {
+    let stem = cube_stem(look)?;
+    // A quote cannot be quoted; no sane path has one.
+    if look.contains('\'') {
         return None;
     }
-    // Single quotes keep the `:` of a Windows path from ending the option.
-    Some(format!("lut3d=file='{look}':interp=trilinear"))
+    let path = match Path::new(look.trim()) {
+        path if path.is_file() => path.to_path_buf(),
+        _ => bundled_lut(stem)?,
+    };
+    Some(format!(
+        "lut3d=file={}:interp=trilinear",
+        option_value(&path.to_string_lossy())
+    ))
+}
+
+/// `warm-print.cube`, `Warm Print.cube` and `looks/warm-print.cube` as `warm print`.
+fn cube_stem(look: &str) -> Option<&str> {
+    let trimmed = look.trim();
+    let cut = trimmed.len().checked_sub(".cube".len())?;
+    if !trimmed.is_char_boundary(cut) || !trimmed[cut..].eq_ignore_ascii_case(".cube") {
+        return None;
+    }
+    let stem = trimmed[..cut].rsplit(['/', '\\']).next().unwrap_or("");
+    (!stem.is_empty()).then_some(stem)
+}
+
+/// A name with its case, spaces and underscores flattened, so a look can spell a bundled LUT
+/// however it likes.
+fn lut_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    for ch in name.trim().chars() {
+        key.push(match ch {
+            '_' | ' ' => '-',
+            other => other.to_ascii_lowercase(),
+        });
+    }
+    key
+}
+
+/// The bundled LUT a name points at, written into the run directory.
+fn bundled_lut(name: &str) -> Option<PathBuf> {
+    let key = lut_key(name);
+    let (name, text) = BUNDLED_LUTS.iter().find(|(lut, _)| *lut == key)?;
+    let path = lut_dir()?.join(format!("{name}.cube"));
+    // Rewrite only when it is not already the right size, which is every run but the first.
+    let size = std::fs::metadata(&path).map(|meta| meta.len()).ok();
+    if size != Some(text.len() as u64) {
+        std::fs::write(&path, text).ok()?;
+    }
+    path.is_file().then_some(path)
+}
+
+/// The directory the bundled LUTs are unpacked into, made once per process.
+fn lut_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("editroom-luts-v1");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+/// One filter option value, quoted the way ffmpeg's filter parser reads it.
+///
+/// Inside `'…'` the parser takes everything literally except `'` itself, but it handles the
+/// quoting *after* the escaping pass, so a `\` still has to be doubled and a `:` — which would end
+/// the option — still has to be escaped. Both are what a Windows path is made of.
+fn option_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\\' || ch == ':' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
 }
 
 /// The built-in looks, `BuiltInLook.all` (`ColorGrade.swift:126-135`) plus the retired one
@@ -924,5 +1223,566 @@ mod tests {
             after < 8.0,
             "mono still has {after:.1} of colour in it: {chain}"
         );
+    }
+
+    // ---- HDR --------------------------------------------------------------------------------
+
+    #[test]
+    fn the_hdr_step_only_runs_when_a_hdr_source_meets_an_sdr_delivery() {
+        for path in TonePath::ALL {
+            assert_eq!(hdr_to_sdr_with(path, false, false), "", "{path:?}");
+            assert_eq!(hdr_to_sdr_with(path, false, true), "", "{path:?}");
+            assert_eq!(hdr_to_sdr_with(path, true, true), "", "{path:?}");
+            assert!(!hdr_to_sdr_with(path, true, false).is_empty(), "{path:?}");
+        }
+        // `None` is the one path that never says anything.
+        for (src, target) in [(true, false), (false, false), (true, true)] {
+            assert_eq!(hdr_to_sdr_with(TonePath::None, src, target), "");
+        }
+    }
+
+    #[test]
+    fn the_zscale_chain_is_the_one_the_brief_names() {
+        assert_eq!(
+            hdr_to_sdr_with(TonePath::Zscale, true, false),
+            "zscale=t=linear:npl=100,tonemap=hable,\
+             zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
+        );
+        // The other two are their own chains, none of them empty, and none of them pretends to be
+        // the good one.
+        assert!(TonePath::Colorspace.chain().starts_with("colorspace="));
+        assert!(TonePath::Tonemap.chain().ends_with(",format=yuv420p"));
+        assert_ne!(TonePath::Zscale.chain(), TonePath::Colorspace.chain());
+        assert_ne!(TonePath::Colorspace.chain(), TonePath::Tonemap.chain());
+        assert_ne!(TonePath::Tonemap.chain(), TonePath::Zscale.chain());
+        assert_eq!(TonePath::None.chain(), "");
+        // Each says what it does, so the export log can say it too.
+        for path in [TonePath::Zscale, TonePath::Colorspace, TonePath::Tonemap] {
+            assert!(!path.note().is_empty(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_step_comes_before_the_grade() {
+        let grade = rich();
+        let plain = full_chain(Some(&grade), Some(&levels()));
+        // Nothing to convert: the chain is the grade's own, character for character.
+        assert_eq!(
+            picture_chain(Some(&grade), Some(&levels()), false, false),
+            plain
+        );
+        assert_eq!(
+            picture_chain(Some(&grade), Some(&levels()), true, true),
+            plain
+        );
+        assert_eq!(picture_chain(None, None, false, false), "");
+        if tone_path() == TonePath::None {
+            eprintln!("no HDR filters on this machine, so the ordering goes unchecked");
+            return;
+        }
+        let chain = picture_chain(Some(&grade), Some(&levels()), true, false);
+        let hdr_at = chain
+            .find("tonemap")
+            .or_else(|| chain.find("colorspace"))
+            .expect("the HDR step");
+        let grade_at = chain.find("colorbalance").expect("the grade");
+        assert!(hdr_at < grade_at, "{chain}");
+        assert!(
+            chain.starts_with("zscale=") || chain.starts_with("colorspace="),
+            "{chain}"
+        );
+    }
+
+    /// A short stable name for a chain, so two tests never share a temporary file.
+    fn tag(text: &str) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+
+    /// Where ffprobe lives, the same rule as ffmpeg's.
+    fn ffprobe() -> PathBuf {
+        if let Ok(dir) = std::env::var("EDITROOM_FFMPEG_DIR") {
+            let candidate = Path::new(&dir).join(if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            });
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        PathBuf::from(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        })
+    }
+
+    /// An HDR clip to convert: the test card encoded as HLG.
+    ///
+    /// The real thing is an SDR picture carried up to HLG by `zscale`, so its white sits at the
+    /// 100-nit reference level a camera would put it at and the conversion has something honest
+    /// to undo. A build without zscale cannot write that, so the fixture falls back to relabelling
+    /// the picture as HLG with `setparams` — which is a real shape of HDR file too. FFV1 keeps it
+    /// lossless, so nothing but the filters under test moves a pixel.
+    fn hlg_clip() -> Option<&'static Path> {
+        static CLIP: OnceLock<Option<PathBuf>> = OnceLock::new();
+        CLIP.get_or_init(|| {
+            let path = std::env::temp_dir().join("editroom-hlg-fixture.mkv");
+            let proper = concat!(
+                "format=yuv420p,",
+                "zscale=pin=bt709:tin=bt709:min=bt709:p=bt2020:t=arib-std-b67:m=bt2020nc:r=tv:npl=100,",
+                "format=yuv420p10le"
+            );
+            let tagged = concat!(
+                "format=yuv420p10le,",
+                "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc"
+            );
+            let encode = |filter: &str| {
+                Command::new(ffmpeg())
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        TESTCARD,
+                        "-vf",
+                        filter,
+                        "-c:v",
+                        "ffv1",
+                        "-pix_fmt",
+                        "yuv420p10le",
+                    ])
+                    .arg(&path)
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            };
+            (encode(proper) || encode(tagged)).then_some(path)
+        })
+        .as_deref()
+    }
+
+    /// One frame of a file, through a chain, as raw rgb24.
+    fn frame_from(path: &Path, chain: &str) -> Option<Vec<u8>> {
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        if !chain.is_empty() {
+            args.push("-vf".into());
+            args.push(chain.into());
+        }
+        args.extend(
+            ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"].map(String::from),
+        );
+        let out = Command::new(ffmpeg()).args(&args).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    /// The `color_transfer` ffprobe reads back from a file re-encoded through `chain`.
+    fn transfer_of(path: &Path, chain: &str) -> Option<String> {
+        let out = std::env::temp_dir().join(format!("editroom-hlg-{}.mkv", tag(chain)));
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-y".into(),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        if !chain.is_empty() {
+            args.push("-vf".into());
+            args.push(chain.into());
+        }
+        args.extend(["-c:v", "ffv1", "-pix_fmt", "yuv420p"].map(String::from));
+        args.push(out.to_string_lossy().into_owned());
+        let status = Command::new(ffmpeg()).args(&args).status().ok()?;
+        if !status.success() {
+            return None;
+        }
+        let probe = Command::new(ffprobe())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-show_entries",
+                "stream=color_transfer",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(&out)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    #[test]
+    fn the_machine_picks_a_path_it_can_actually_run() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the probe goes unchecked");
+            return;
+        }
+        let path = tone_path();
+        // ffmpeg is here, so at least one of the three has to work.
+        assert_ne!(path, TonePath::None, "ffmpeg took none of the three chains");
+        assert!(chain_runs(path.chain()), "{path:?}");
+        assert_eq!(hdr_to_sdr(true, false), path.chain());
+        assert_eq!(hdr_to_sdr(true, true), "");
+        // It is measured once, so asking again is the same answer.
+        assert_eq!(tone_path(), path);
+    }
+
+    #[test]
+    fn ffmpeg_tone_maps_a_hlg_clip_into_rec709() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the HDR pass goes unchecked");
+            return;
+        }
+        let Some(clip) = hlg_clip() else {
+            eprintln!("could not build the HLG fixture");
+            return;
+        };
+        // The fixture really is HDR, or nothing below means anything.
+        assert_eq!(
+            transfer_of(clip, "").as_deref(),
+            Some("arib-std-b67"),
+            "the fixture did not keep its HLG tags"
+        );
+
+        let plain = frame_from(clip, "").expect("the HLG clip on its own");
+        let converted = frame_from(clip, &hdr_to_sdr_with(TonePath::Zscale, true, false))
+            .expect("the HLG clip through the conversion");
+        assert_eq!(
+            plain.len(),
+            converted.len(),
+            "the conversion resized the picture"
+        );
+
+        let before = mean(&plain);
+        let after = mean(&converted);
+        // It is a different picture...
+        assert!(
+            moved(&plain, &converted) > 0.2,
+            "only {:.1}% of the picture moved",
+            moved(&plain, &converted) * 100.0
+        );
+        // ...and neither crushed nor blown out: reading HLG straight as Rec. 709 leaves the test
+        // card around 100/255, and a conversion that failed to tone map would sit near 0 or 255.
+        for channel in 0..3 {
+            assert!(
+                after[channel] > 40.0 && after[channel] < 240.0,
+                "channel {channel} averages {:.1} (was {:.1})",
+                after[channel],
+                before[channel]
+            );
+        }
+
+        // The file that comes out is tagged Rec. 709, which is the whole point.
+        assert_eq!(
+            transfer_of(clip, &hdr_to_sdr_with(TonePath::Zscale, true, false)).as_deref(),
+            Some("bt709")
+        );
+
+        // Leave the frame behind for a look at it.
+        let out = std::env::temp_dir().join("editroom-hdr");
+        std::fs::create_dir_all(&out).expect("a place to write the frame");
+        for (name, chain) in [
+            ("hlg-as-is.png", String::new()),
+            (
+                "hlg-to-sdr.png",
+                hdr_to_sdr_with(TonePath::Zscale, true, false),
+            ),
+        ] {
+            let mut args = vec![
+                "-hide_banner".to_string(),
+                "-loglevel".into(),
+                "error".into(),
+                "-nostdin".into(),
+                "-y".into(),
+                "-i".into(),
+                clip.to_string_lossy().into_owned(),
+            ];
+            if !chain.is_empty() {
+                args.push("-vf".into());
+                args.push(chain);
+            }
+            args.extend(["-frames:v", "1"].map(String::from));
+            args.push(out.join(name).to_string_lossy().into_owned());
+            let status = Command::new(ffmpeg()).args(&args).status();
+            assert_eq!(status.map(|s| s.success()).unwrap_or(false), true);
+        }
+        eprintln!("HDR frames: {}", out.display());
+    }
+
+    #[test]
+    fn every_tone_path_runs_in_ffmpeg_without_being_refused() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the fallbacks go unchecked");
+            return;
+        }
+        let Some(clip) = hlg_clip() else {
+            eprintln!("could not build the HLG fixture");
+            return;
+        };
+        for path in TonePath::ALL {
+            // A fallback is allowed to look worse; it is not allowed to fail or to come out black.
+            let picture = frame_from(clip, path.chain());
+            let Some(picture) = picture else {
+                eprintln!("{path:?} is not available in this build: {}", path.note());
+                continue;
+            };
+            let mean = mean(&picture);
+            assert!(
+                mean.iter().any(|channel| *channel > 12.0),
+                "{path:?} came out black: {mean:?}"
+            );
+        }
+    }
+
+    // ---- .cube looks ------------------------------------------------------------------------
+
+    #[test]
+    fn a_bundled_lut_is_found_however_it_is_spelled() {
+        let direct = lut_chain("warm-print.cube").expect("warm-print.cube");
+        assert!(direct.starts_with("lut3d=file='"), "{direct}");
+        assert!(direct.ends_with(".cube':interp=trilinear"), "{direct}");
+        // Same LUT through the other spellings a project might use.
+        for other in ["Warm Print.cube", " warm-print.CUBE ", "warm_print.cube"] {
+            assert_eq!(
+                lut_chain(other).as_deref(),
+                Some(direct.as_str()),
+                "{other}"
+            );
+        }
+        // A path that is really on disk is used where it lies rather than unpacked again; either
+        // way the filter names the same LUT.
+        let from_disk = lut_chain("assets/luts/warm-print.cube").expect("the file in the repo");
+        assert!(from_disk.contains("warm-print.cube"), "{from_disk}");
+        assert!(from_disk.starts_with("lut3d=file='"), "{from_disk}");
+        // And a name that is not one of the three is not a LUT at all.
+        for other in ["Mono", "Mono.cube", "no-such-look.cube", "warm-print"] {
+            assert_eq!(lut_chain(other), None, "{other}");
+        }
+        // The three really are three different filters.
+        let chains: Vec<String> = ["warm-print", "mono-noir", "teal-orange"]
+            .iter()
+            .filter_map(|name| lut_chain(&format!("{name}.cube")))
+            .collect();
+        assert_eq!(chains.len(), 3);
+        for (index, chain) in chains.iter().enumerate() {
+            assert!(!chains[..index].contains(chain), "{chain} is listed twice");
+        }
+    }
+
+    #[test]
+    fn a_lut_path_survives_ffmpegs_parser() {
+        // A backslash or a colon left as it is would end or split the option, and ffmpeg would
+        // refuse the whole graph — `D:\…` has both. Everything a path is made of has to come back
+        // escaped, and the value has to stay quoted.
+        let escaped = option_value(r"D:\剪辑软件\editroom-cpui\assets\luts\warm-print.cube");
+        assert_eq!(
+            escaped,
+            r"'D\:\\剪辑软件\\editroom-cpui\\assets\\luts\\warm-print.cube'"
+        );
+        // A plain relative path has nothing to escape and still gets its quotes.
+        assert_eq!(
+            option_value("luts/warm-print.cube"),
+            "'luts/warm-print.cube'"
+        );
+    }
+
+    #[test]
+    fn the_bundled_luts_are_the_files_in_the_repository() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("luts");
+        for (name, text) in BUNDLED_LUTS {
+            let path = dir.join(format!("{name}.cube"));
+            let on_disk = std::fs::read_to_string(&path)
+                .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            assert_eq!(
+                &on_disk, text,
+                "{name} drifted from the file in assets/luts"
+            );
+        }
+    }
+
+    #[test]
+    fn every_cube_is_a_full_17_cube_of_sane_numbers() {
+        for (name, text) in BUNDLED_LUTS {
+            let mut size = None;
+            let mut rows = 0usize;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+                    size = rest.trim().parse::<usize>().ok();
+                    continue;
+                }
+                if !line.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-') {
+                    continue; // TITLE, DOMAIN_MIN, DOMAIN_MAX
+                }
+                let values: Vec<f64> = line
+                    .split_whitespace()
+                    .filter_map(|value| value.parse().ok())
+                    .collect();
+                assert_eq!(values.len(), 3, "{name}: {line}");
+                for value in &values {
+                    assert!((0.0..=1.0).contains(value), "{name}: {value} in {line}");
+                }
+                rows += 1;
+            }
+            let size = size.unwrap_or_else(|| panic!("{name} has no LUT_3D_SIZE"));
+            assert_eq!(rows, size * size * size, "{name} is not a {size} cube");
+        }
+    }
+
+    #[test]
+    fn a_cube_that_is_not_there_falls_back_to_the_built_in_look() {
+        // `Mono.cube` names no file, so the look is the built-in `Mono`.
+        let mut by_file = ColorGrade::default();
+        by_file.look = Some("Mono.cube".into());
+        by_file.look_intensity = 1.0;
+        let mut by_name = ColorGrade::default();
+        by_name.look = Some("Mono".into());
+        by_name.look_intensity = 1.0;
+        assert_eq!(filter_chain(&by_file), filter_chain(&by_name));
+        assert!(!filter_chain(&by_file).is_empty());
+        // A `.cube` that is neither on disk nor bundled, and names no look either, is dropped.
+        let mut orphans = rich();
+        let plain = filter_chain(&orphans);
+        orphans.look = Some("looks/not-here.cube".into());
+        assert_eq!(filter_chain(&orphans), plain);
+    }
+
+    #[test]
+    fn look_intensity_blends_a_lut_the_way_it_blends_a_built_in_look() {
+        let mut grade = ColorGrade::default();
+        grade.look = Some("teal-orange.cube".into());
+        grade.look_intensity = 1.0;
+        let whole = filter_chain(&grade);
+        assert!(whole.starts_with("lut3d=file="), "{whole}");
+        assert!(whole.ends_with("interp=trilinear"), "{whole}");
+
+        grade.look_intensity = 0.5;
+        let half = filter_chain(&grade);
+        assert!(half.starts_with("split[gbase][glook];[glook]"), "{half}");
+        assert!(
+            half.contains("blend=all_mode=normal:all_opacity=0.5000"),
+            "{half}"
+        );
+        assert!(half.contains("lut3d=file="), "{half}");
+
+        // Zero is the same as no look at all.
+        grade.look_intensity = 0.0;
+        assert_eq!(filter_chain(&grade), "");
+        // And a LUT with slides on top keeps the sliders after it.
+        let mut with_sliders = ColorGrade::default();
+        with_sliders.look = Some("teal-orange.cube".into());
+        with_sliders.look_intensity = 1.0;
+        with_sliders.contrast = 20.0;
+        let chain = filter_chain(&with_sliders);
+        let lut_at = chain.find("lut3d=").expect("the lut");
+        let contrast_at = chain.find("(val/255-0.5)").expect("the sliders");
+        assert!(lut_at < contrast_at, "{chain}");
+    }
+
+    #[test]
+    fn ffmpeg_runs_the_bundled_luts_and_they_change_the_picture() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg on this machine, so the LUTs go unchecked");
+            return;
+        }
+        let plain = frame(TESTCARD, "").expect("the test pattern on its own");
+        let before = mean(&plain);
+        let colour = colourfulness(&plain);
+        assert!(colour > 100.0, "the test pattern is meant to be colourful");
+
+        let mut frames = Vec::new();
+        for name in ["warm-print", "mono-noir", "teal-orange"] {
+            let chain = lut_chain(&format!("{name}.cube")).expect(name);
+            let graded = frame(TESTCARD, &chain).expect("the test pattern through the LUT");
+            assert_eq!(graded.len(), plain.len(), "{name} resized the picture");
+            let shift = moved(&plain, &graded);
+            assert!(
+                shift > 0.05,
+                "{name} moved only {:.1}% of the picture: {chain}",
+                shift * 100.0
+            );
+            let after = mean(&graded);
+            for channel in 0..3 {
+                assert!(
+                    after[channel] > 8.0 && after[channel] < 250.0,
+                    "{name} channel {channel} averages {:.1}",
+                    after[channel]
+                );
+            }
+            frames.push((name, graded));
+        }
+
+        // Mono noir is the black-and-white one.
+        let mono = colourfulness(&frames[1].1);
+        assert!(mono < 8.0, "mono noir still has {mono:.1} of colour");
+
+        // Warm print is warm: red gains on blue.
+        let warm = mean(&frames[0].1);
+        assert!(
+            warm[0] - warm[2] > before[0] - before[2],
+            "warm print left red at {:.1} and blue at {:.1} (was {:.1} / {:.1})",
+            warm[0],
+            warm[2],
+            before[0],
+            before[2]
+        );
+
+        // Teal and orange pulls the two ends apart: shadows go blue, highlights go warm.
+        let split = mean(&frames[2].1);
+        assert!(
+            (split[2] - before[2]).abs() > 1.0 || (split[0] - before[0]).abs() > 1.0,
+            "teal and orange left the picture at {split:?} (was {before:?})"
+        );
+
+        let out = std::env::temp_dir().join("editroom-luts");
+        std::fs::create_dir_all(&out).expect("a place to write the frames");
+        for (name, _) in &frames {
+            let chain = lut_chain(&format!("{name}.cube")).expect(name);
+            let status = Command::new(ffmpeg())
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    TESTCARD,
+                    "-vf",
+                    &chain,
+                    "-frames:v",
+                    "1",
+                ])
+                .arg(out.join(format!("{name}.png")))
+                .status();
+            assert_eq!(status.map(|s| s.success()).unwrap_or(false), true);
+        }
+        eprintln!("LUT frames: {}", out.display());
     }
 }
