@@ -12,7 +12,9 @@
 pub mod apply;
 pub mod llm;
 pub mod planner;
+pub mod show;
 
 pub use apply::{Outcome, apply};
 pub use llm::{Config, LlmError};
 pub use planner::{Edit, Plan, plan};
+pub use show::Show;

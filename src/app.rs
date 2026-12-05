@@ -74,6 +74,8 @@ pub struct EditroomApp {
     pub frame_revision: u64,
     /// The timeline gesture in progress: a click, a drag, a trim, the playhead, a marquee.
     gesture: crate::ui::hit::Gesture,
+    /// A Magic plan being played onto the timeline, one edit per beat.
+    pub magic_show: Option<crate::magic::Show>,
     /// The timeline's rows, owned: `ui` fills them, `paint` reads them, because the lane area is
     /// a `custom_area` painted after `ui` has returned and cannot borrow the project.
     timeline_rows: TimelineRows,
@@ -294,6 +296,7 @@ impl EditroomApp {
             preview_from: None,
             frame_revision: 0,
             gesture: crate::ui::hit::Gesture::new(),
+            magic_show: None,
             timeline_rows: TimelineRows::default(),
             captions: CaptionCache::default(),
         }
@@ -694,6 +697,39 @@ impl App for EditroomApp {
         let title = self.project_title();
         let state = if self.dirty { Some("Edited") } else { None };
         self.ensure_frame(time);
+
+        // A Magic plan plays one edit per beat: the clock says which are due, each is applied as
+        // its own undoable step, and the window keeps asking for frames until the show is over.
+        if self.magic_show.is_some() {
+            let now = std::time::Instant::now();
+            let mut due = Vec::new();
+            let mut finished = false;
+            if let Some(show) = self.magic_show.as_mut() {
+                due = show.tick(now);
+                finished = !show.is_running();
+            }
+            let mut done_lines = Vec::new();
+            for index in due {
+                let edit = self
+                    .magic_show
+                    .as_ref()
+                    .and_then(|show| show.edits.get(index))
+                    .cloned();
+                if let Some(edit) = edit {
+                    let step =
+                        crate::magic::apply(&mut self.project, &mut self.history, &[edit]);
+                    done_lines.extend(step.done);
+                }
+            }
+            if !done_lines.is_empty() {
+                self.dirty = true;
+            }
+            if finished {
+                self.magic_show = None;
+            } else {
+                ui.request_repaint();
+            }
+        }
 
         // The timeline's pointer handling: press, drag, release. The gesture decides what a click
         // means (select, playhead, trim, marquee) and reports only what changed.

@@ -25,6 +25,9 @@ fn main() -> Result<(), cpui::Error> {
             .and_then(|at| args.get(at + 1))
             .cloned()
     };
+    // A switch with no value: present or not. alue_of would answer None when the flag is last,
+    // which reads as "not given".
+    let flag = |name: &str| args.iter().any(|argument| argument == name);
 
     // `--mcp [project.room]`: serve the MCP tools on stdin/stdout, no window involved.
     if args.iter().any(|argument| argument == "--mcp") {
@@ -133,13 +136,47 @@ fn main() -> Result<(), cpui::Error> {
         for ignored in &plan.ignored {
             println!("  could not read: {ignored}");
         }
-        if value_of("--print").is_none() {
-            let outcome = magic::apply(&mut editor.project, &mut editor.history, &plan.edits);
-            for line in &outcome.done {
-                println!("  done: {line}");
-            }
-            for line in &outcome.skipped {
-                println!("  skipped: {line}");
+        if !flag("--print") {
+            // The show applies one edit per beat, so an interrupted run leaves the edits that had
+            // played — the same rule the panel follows when it animates them.
+            let mut show = magic::Show::new(&plan);
+            if flag("--animate") {
+                let start = std::time::Instant::now();
+                loop {
+                    let now = std::time::Instant::now();
+                    for index in show.tick(now) {
+                        let step = magic::apply(
+                            &mut editor.project,
+                            &mut editor.history,
+                            std::slice::from_ref(&plan.edits[index]),
+                        );
+                        for line in &step.done {
+                            println!("  done: {line}");
+                        }
+                        for line in &step.skipped {
+                            println!("  skipped: {line}");
+                        }
+                    }
+                    if !show.is_running() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    let _ = start;
+                }
+            } else {
+                for index in show.finish() {
+                    let step = magic::apply(
+                        &mut editor.project,
+                        &mut editor.history,
+                        std::slice::from_ref(&plan.edits[index]),
+                    );
+                    for line in &step.done {
+                        println!("  done: {line}");
+                    }
+                    for line in &step.skipped {
+                        println!("  skipped: {line}");
+                    }
+                }
             }
             editor.dirty = true;
             if let Some(path) = value_of("--save-as") {
@@ -191,10 +228,10 @@ fn main() -> Result<(), cpui::Error> {
                 engine::Quality::High
             };
         }
-        if value_of("--hevc").is_some() {
+        if flag("--hevc") {
             settings.codec = engine::Codec::Hevc;
         }
-        if value_of("--captions").is_some() {
+        if flag("--captions") {
             settings.captions = true;
         }
         match engine::plan(&editor.project, &settings) {
