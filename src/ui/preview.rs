@@ -65,6 +65,18 @@ pub fn draw(ui: &mut Ui<'_>, preview: Preview<'_>) {
     });
 }
 
+/// Just the transport bar. Used when the picture above it is drawn by `ui::screen` into a
+/// `custom_area`, which is how a decoded frame reaches the window.
+pub fn transport(ui: &mut Ui<'_>, preview: Preview<'_>) {
+    let p = preview.palette;
+    ui.canvas(Sizing::FILL, TRANSPORT_HEIGHT)
+        .paint(move |mut painter| {
+            let (w, h) = painter.size();
+            painter.rect(Rect::new(0.0, 0.0, w, h), p.bg_c());
+            draw_transport(&mut painter, w, h, p, &preview);
+        });
+}
+
 /// The largest 16:9 picture inside `stage`, less `margin` on every side, centred.
 fn fit_16_9(stage: Rect, margin: f32) -> (f32, f32, f32, f32) {
     let avail_w = (stage.w - margin * 2.0).max(1.0);

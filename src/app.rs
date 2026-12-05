@@ -1,13 +1,24 @@
 //! The application: the shell Editroom's `ContentView` builds, with each panel drawn by its own
-//! canvas. Every size and colour comes from the Swift source; see `docs/spec-ui.md`.
+//! canvas over one [`Project`].
+//!
+//! The project is the truth. Panels are handed borrowed rows derived from it every frame, so there
+//! is no second copy of the edit to keep in step — an edit changes the project and the next frame
+//! shows it, which is how cpui's immediate mode wants it.
+
+use std::path::PathBuf;
 
 use cpui::{App, Color, Rect, Sizing, Ui};
 
+use crate::engine::{Clock, simple_time, timecode};
+use crate::model::{
+    Clip as ProjectClip, ClipKind as ProjectClipKind, History, MediaAsset, MediaKind, Project,
+    TrackKind, Uuid,
+};
 use crate::theme::{self, AppTheme, ClipKind, Palette, hairline};
 use crate::ui::inspector::{self, Inspector};
 use crate::ui::library::{self, Library, MediaItem, ThumbLook};
 use crate::ui::preview::{self, Preview};
-use crate::ui::timeline::{self, Clip, Timeline, TrackHeader};
+use crate::ui::timeline::{self, Clip as TimelineClip, Timeline, TrackHeader};
 use crate::ui::title_bar::{self, TitleBar};
 
 /// `PanelLayout.libraryWidth` (`Model/Workspace.swift`), clamped as `ContentView.swift:34` does.
@@ -22,123 +33,175 @@ pub const TIMELINE_MIN: f32 = 170.0;
 /// `ContentView.swift:44`: the timeline may not take more than the window less this.
 pub const TIMELINE_TOP_MARGIN: f32 = 240.0;
 
-/// One media item in the panel. The real model keeps project assets; this is what the panel draws.
-/// The four rows are the design's own, so `--shot` can be compared with `redesign-mock.png`.
-struct MediaRow {
-    name: String,
-    detail: String,
-    look: ThumbLook,
-    selected: bool,
-}
-
-struct TrackRow {
-    name: String,
-    kind: ClipKind,
-    muted: bool,
-    solo: bool,
-    locked: bool,
-    hidden: bool,
-    volume_db: f32,
-}
-
 pub struct EditroomApp {
     pub theme: AppTheme,
     pub system_dark: bool,
     pub library_width: f32,
     pub timeline_height: f32,
-    pub project_title: String,
-    pub project_state: Option<String>,
-    media: Vec<MediaRow>,
-    tracks: Vec<TrackRow>,
-    /// The clips the timeline draws. The sample project's edit, so the panel has something to show.
-    clips: Vec<Clip<'static>>,
-    playhead: f32,
-    seconds_visible: f32,
-    search: String,
-    tool_cut: bool,
-    snapping: bool,
-    sticky: bool,
-    skimming: bool,
-    playing: bool,
-    looped: bool,
+    /// The edit. Everything on screen is derived from this.
+    pub project: Project,
+    pub history: History,
+    /// The playhead, and whether it is running.
+    pub clock: Clock,
+    /// The clips the timeline shows as selected.
+    pub selection: Vec<Uuid>,
+    /// The media row highlighted in the panel.
+    pub media_selection: Option<Uuid>,
+    /// Where the project was read from, once it has been saved somewhere.
+    pub path: Option<PathBuf>,
+    /// Whether the project has changes that are not on disk.
+    pub dirty: bool,
+    /// A name to show when there is no file yet (--name).
+    pub project_label: Option<String>,
+    pub search: String,
+    pub tool_cut: bool,
+    pub snapping: bool,
+    pub sticky: bool,
+    pub skimming: bool,
+    /// How many seconds the lanes show across the window.
+    pub seconds_visible: f32,
     /// Set when drawing into memory (`--shot`), where there is no window to ask for its size.
     pub viewport: Option<(f32, f32)>,
     /// The splitters, while one of them is being dragged.
     library_drag: crate::ui::splitter::Drag,
     timeline_drag: crate::ui::splitter::Drag,
+    /// The frame the viewer is showing, and the clip and source time it came from.
+    pub preview_frame: Option<crate::engine::Rgba>,
+    preview_from: Option<(Uuid, i64)>,
+    /// Bumped whenever the viewer's picture changes, so the area is redrawn only then.
+    pub frame_revision: u64,
 }
 
 impl Default for EditroomApp {
     fn default() -> Self {
-        Self {
+        Self::with_sample_project()
+    }
+}
+
+impl EditroomApp {
+    /// An empty editor.
+    pub fn new() -> EditroomApp {
+        EditroomApp {
             theme: AppTheme::Dark,
             system_dark: true,
             library_width: LIBRARY_DEFAULT,
             timeline_height: TIMELINE_DEFAULT,
-            project_title: "Untitled".into(),
-            project_state: None,
-            media: vec![
-                MediaRow {
-                    name: "Ridge walk".into(),
-                    detail: "0:42 · 3840×2160".into(),
-                    look: ThumbLook::Mountains,
-                    selected: true,
-                },
-                MediaRow {
-                    name: "Golden hour".into(),
-                    detail: "1:06 · 3840×2160".into(),
-                    look: ThumbLook::Warm,
-                    selected: false,
-                },
-                MediaRow {
-                    name: "Interview A".into(),
-                    detail: "6:18 · 1920×1080".into(),
-                    look: ThumbLook::Portrait,
-                    selected: false,
-                },
-                MediaRow {
-                    name: "Score v2".into(),
-                    detail: "3:12 · Audio".into(),
-                    look: ThumbLook::Wave,
-                    selected: false,
-                },
-            ],
-            // The model's order: video tracks bottom-up (V1 first, as `Project.videoTracks` has
-            // them), audio tracks top-down (A1 first). The timeline draws them from the top, so
-            // V2 ends up above V1 and A2 below A1.
-            tracks: vec![
-                TrackRow { name: "V1".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
-                TrackRow { name: "V2".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
-                TrackRow { name: "A1".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: -3.0 },
-                TrackRow { name: "A2".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
-            ],
-            // The sample edit, cut to match `design/redesign-mock.png`: a title over two shots and an
-            // interview on the picture tracks, the interview's sound on A1, and the score running
-            // under all of it.
-            clips: vec![
-                Clip { track: "V2", start: 11.0, duration: 5.0, kind: ClipKind::Text, name: "The Coast", ..Default::default() },
-                Clip { track: "V1", start: 0.0, duration: 8.0, kind: ClipKind::Video, name: "Golden hour", ..Default::default() },
-                Clip { track: "V1", start: 8.0, duration: 12.0, kind: ClipKind::Video, name: "Ridge walk", speed: 2.0, selected: true, ..Default::default() },
-                Clip { track: "V1", start: 20.0, duration: 15.0, kind: ClipKind::Video, name: "Interview A", ..Default::default() },
-                Clip { track: "A1", start: 20.0, duration: 15.0, kind: ClipKind::Audio, name: "Interview A", ..Default::default() },
-                Clip { track: "A2", start: 0.0, duration: 50.0, kind: ClipKind::Audio, name: "Score v2", fade_in: 1.5, fade_out: 2.5, ..Default::default() },
-            ],
-            playhead: 12.0,
-            seconds_visible: 54.0,
+            project: Project::default(),
+            history: History::new(),
+            clock: Clock::new(30.0),
+            selection: Vec::new(),
+            media_selection: None,
+            path: None,
+            dirty: false,
+            project_label: None,
             search: String::new(),
             tool_cut: false,
             snapping: true,
             sticky: false,
             skimming: false,
-            playing: false,
-            looped: false,
+            seconds_visible: 54.0,
             viewport: None,
             library_drag: crate::ui::splitter::Drag::default(),
             timeline_drag: crate::ui::splitter::Drag::default(),
+            preview_frame: None,
+            preview_from: None,
+            frame_revision: 0,
         }
     }
-}
-impl EditroomApp {
+
+    /// The editor with the sample edit `design/redesign-mock.png` shows, so `--shot` can be
+    /// compared with the design before anything has been imported.
+    pub fn with_sample_project() -> EditroomApp {
+        let mut app = EditroomApp::new();
+        let mut project = Project::default();
+        project.clips.clear();
+
+        // Four pieces of media, named as the design names them.
+        let names: [(&str, MediaKind, f64, i64, i64, ThumbLook); 4] = [
+            ("Ridge walk", MediaKind::Video, 42.0, 3840, 2160, ThumbLook::Mountains),
+            ("Golden hour", MediaKind::Video, 66.0, 3840, 2160, ThumbLook::Warm),
+            ("Interview A", MediaKind::Video, 378.0, 1920, 1080, ThumbLook::Portrait),
+            ("Score v2", MediaKind::Audio, 192.0, 0, 0, ThumbLook::Wave),
+        ];
+        for (name, kind, duration, width, height, _) in names {
+            let extension = match kind {
+                MediaKind::Audio => "wav",
+                _ => "mov",
+            };
+            project.assets.push(MediaAsset {
+                id: Uuid::new(),
+                path: format!("/footage/{name}.{extension}"),
+                relative_path: None,
+                playable_path: None,
+                name: name.to_owned(),
+                kind,
+                duration,
+                width,
+                height,
+                fps: 24.0,
+                has_audio: matches!(kind, MediaKind::Video),
+                bookmark: None,
+            });
+        }
+
+        let v1 = project.video_tracks[0].id;
+        let v2 = project.video_tracks[1].id;
+        let a1 = project.audio_tracks[0].id;
+        let a2 = project.audio_tracks[1].id;
+        project.audio_tracks[0].gain_db = -3.0;
+
+        let mut clip = |track: Uuid, start: f64, duration: f64, kind: ProjectClipKind, name: &str, asset: Option<&str>| {
+            let mut clip = ProjectClip::new(track, kind, start, duration);
+            clip.asset_id = asset.and_then(|name| {
+                project.assets.iter().find(|a| a.name == name).map(|a| a.id)
+            });
+            if kind == ProjectClipKind::Text {
+                clip.text.string = name.to_owned();
+            }
+            clip
+        };
+        let golden = project.assets[1].id;
+        let ridge = project.assets[0].id;
+        let interview = project.assets[2].id;
+        let score = project.assets[3].id;
+        let _ = (golden, ridge, interview, score);
+
+        let mut title = clip(v2, 11.0, 5.0, ProjectClipKind::Text, "The Coast", None);
+        title.color = crate::model::Rgba::new(0.16, 0.16, 0.2, 1.0);
+
+        let mut ridge_clip = clip(v1, 8.0, 12.0, ProjectClipKind::Video, "Ridge walk", Some("Ridge walk"));
+        ridge_clip.speed = 2.0;
+        ridge_clip.gain_db = -3.0;
+        ridge_clip.grade = Some(crate::model::ColorGrade::default());
+        ridge_clip.transform = Some(crate::model::ClipTransform {
+            scale: 1.12,
+            x: 0.0,
+            y: -64.0 / 1080.0,
+            ..Default::default()
+        });
+
+        let mut score_clip = clip(a2, 0.0, 50.0, ProjectClipKind::Audio, "Score v2", Some("Score v2"));
+        score_clip.fade_in = 1.5;
+        score_clip.fade_out = 2.5;
+
+        let selected = ridge_clip.id;
+        project.clips = vec![
+            title,
+            clip(v1, 0.0, 8.0, ProjectClipKind::Video, "Golden hour", Some("Golden hour")),
+            ridge_clip,
+            clip(v1, 20.0, 15.0, ProjectClipKind::Video, "Interview A", Some("Interview A")),
+            clip(a1, 20.0, 15.0, ProjectClipKind::Audio, "Interview A", Some("Interview A")),
+            score_clip,
+        ];
+
+        app.clock = Clock::new(project.fps);
+        app.clock.seek(12.0);
+        app.project = project;
+        app.selection = vec![selected];
+        app.media_selection = app.project.assets.first().map(|asset| asset.id);
+        app
+    }
+
     pub fn palette(&self) -> Palette {
         self.theme.palette(self.system_dark)
     }
@@ -161,49 +224,138 @@ impl EditroomApp {
         });
     }
 
-    /// A horizontal hairline between the editor and the timeline.
-    fn h_hairline(&self, ui: &mut Ui<'_>, p: Palette) {
-        ui.canvas(Sizing::FILL, 1.0).paint(move |mut painter| {
-            let (w, h) = painter.size();
-            painter.rect(Rect::new(0.0, 0.0, w, h), hairline(p, false));
-        });
+    /// The selected clip, if exactly one is.
+    pub fn active_clip(&self) -> Option<&ProjectClip> {
+        match self.selection.as_slice() {
+            [id] => self.project.clip(*id),
+            _ => None,
+        }
+    }
+
+    /// The name of the track a clip sits on: V1, V2, A1, A2 …
+    fn track_name(&self, track: Uuid) -> String {
+        if let Some(index) = self.project.video_tracks.iter().position(|t| t.id == track) {
+            return format!("V{}", index + 1);
+        }
+        if let Some(index) = self.project.audio_tracks.iter().position(|t| t.id == track) {
+            return format!("A{}", index + 1);
+        }
+        String::new()
+    }
+
+    /// A media row's second line: its length and its picture's size, or just its kind for sound.
+    /// (The media panel's own formatting, `UI/LibraryView.swift`.)
+    fn media_detail(asset: &MediaAsset) -> String {
+        let length = simple_time(asset.duration);
+        match asset.kind {
+            MediaKind::Audio => format!("{length} · Audio"),
+            MediaKind::Image => format!("{length} · {}×{}", asset.width, asset.height),
+            MediaKind::Video => format!("{length} · {}×{}", asset.width, asset.height),
+        }
+    }
+
+    /// Which of the panel's drawn stand-ins to use for an asset whose real picture has not been
+    /// decoded yet. Once a thumbnail is available this goes away.
+    fn thumb_look(asset: &MediaAsset) -> ThumbLook {
+        match asset.kind {
+            MediaKind::Audio => ThumbLook::Wave,
+            MediaKind::Image => ThumbLook::Portrait,
+            MediaKind::Video => {
+                if asset.width > asset.height {
+                    ThumbLook::Mountains
+                } else {
+                    ThumbLook::Portrait
+                }
+            }
+        }
+    }
+
+    /// The clip kind the timeline draws with.
+    fn timeline_kind(kind: ProjectClipKind) -> ClipKind {
+        match kind {
+            ProjectClipKind::Video => ClipKind::Video,
+            ProjectClipKind::Audio => ClipKind::Audio,
+            ProjectClipKind::Image => ClipKind::Image,
+            ProjectClipKind::Text => ClipKind::Text,
+            ProjectClipKind::Solid => ClipKind::Solid,
+        }
     }
 }
 
 impl App for EditroomApp {
+    /// The viewer's picture. `custom_area` hands its rectangle here, and the decoded frame goes
+    /// straight into the window's pixels.
+    fn paint(&mut self, tag: u32, frame: &mut cpui::Frame<'_>, rect: Rect) {
+        if tag != crate::ui::screen::TAG {
+            return;
+        }
+        let title = self.title_at(self.clock.time());
+        let screen = crate::ui::screen::Screen {
+            palette: self.palette(),
+            picture: self.preview_frame.as_ref(),
+            title: &title,
+            empty: "No clip in the viewer",
+        };
+        crate::ui::screen::draw(frame, rect, &screen);
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let p = self.palette();
         let (win_w, window_h) = self.viewport.unwrap_or_else(|| ui.window_size());
         let _ = win_w;
-        let timeline_h = self.timeline_height_for(window_h);
         let focused = ui.window_focused();
         let _ = self.is_light();
 
+        // The clock, one frame's worth of time. cpui asks for input-driven frames; while playing
+        // it is asked to come back as fast as the display allows.
+        if self.clock.is_playing() {
+            let range = Clock::range(&self.project);
+            self.clock.tick(1.0 / 60.0, range);
+            ui.request_repaint();
+        }
+
+        let time = self.clock.time();
+        let duration = self.project.duration();
+        let title = self.project_title();
+        let state = if self.dirty { Some("Edited") } else { None };
+        self.ensure_frame(time);
+
         ui.column().w_fill().h_fill().gap(0).bg(p.bg_c()).children(|ui| {
             // The title bar drags the window, being drawn rather than given by the system.
-            ui.container(cpui::Style::row().w_fill().h(title_bar::HEIGHT)).drag_window().children(|ui| {
-                title_bar::draw(
-                    ui,
-                    TitleBar {
-                        palette: p,
-                        title: &self.project_title,
-                        state: self.project_state.as_deref(),
-                        progress: None,
-                        focused,
-                    },
-                );
-            });
+            ui.container(cpui::Style::row().w_fill().h(title_bar::HEIGHT))
+                .drag_window()
+                .children(|ui| {
+                    title_bar::draw(
+                        ui,
+                        TitleBar {
+                            palette: p,
+                            title: &title,
+                            state: state.as_deref(),
+                            progress: None,
+                            focused,
+                        },
+                    );
+                });
 
             ui.row().w_fill().h_fill().gap(0).children(|ui| {
+                // The media panel: one row per asset, the selected one lit.
                 {
-                    let items: Vec<MediaItem<'_>> = self
-                        .media
+                    let details: Vec<String> = self
+                        .project
+                        .assets
                         .iter()
-                        .map(|row| MediaItem {
-                            name: &row.name,
-                            detail: &row.detail,
-                            selected: row.selected,
-                            look: row.look,
+                        .map(EditroomApp::media_detail)
+                        .collect();
+                    let items: Vec<MediaItem<'_>> = self
+                        .project
+                        .assets
+                        .iter()
+                        .zip(details.iter())
+                        .map(|(asset, detail)| MediaItem {
+                            name: &asset.name,
+                            detail,
+                            selected: self.media_selection == Some(asset.id),
+                            look: EditroomApp::thumb_look(asset),
                         })
                         .collect();
                     library::draw(
@@ -223,33 +375,59 @@ impl App for EditroomApp {
                     self.library_width =
                         (x - crate::ui::splitter::HIT * 0.5).clamp(LIBRARY_MIN, LIBRARY_MAX);
                 }
-                preview::draw(
-                    ui,
-                    Preview {
+                // The viewer: the picture is a `custom_area` painted from a decoded frame, the
+                // transport under it a canvas.
+                {
+                    let preview = Preview {
                         palette: p,
-                        timecode: "00:00:12:06",
-                        duration: "00:01:24:15",
-                        playing: self.playing,
-                        looped: self.looped,
+                        timecode: &timecode(time, self.project.fps),
+                        duration: &timecode(duration, self.project.fps),
+                        playing: self.clock.is_playing(),
+                        looped: self.clock.looped,
                         fit: "Fit",
                         picture: true,
-                        title: "The Coast",
-                    },
-                );
+                        title: "",
+                    };
+                    ui.column().w_fill().h_fill().gap(0).children(|ui| {
+                        ui.custom_area(crate::ui::screen::TAG, Sizing::FILL, Sizing::FILL)
+                            .opaque()
+                            .revision(self.frame_revision);
+                        preview::transport(ui, preview);
+                    });
+                }
                 self.v_hairline(ui, p);
-                inspector::draw(
-                    ui,
-                    Inspector {
-                        palette: p,
-                        clip_name: "Ridge walk",
-                        clip_detail: "V1 · 00:06:0:18",
-                        speed: 2.0,
-                        volume_db: -3.0,
-                        scale: 1.12,
-                        offset_x: 0,
-                        offset_y: -64,
-                    },
-                );
+                {
+                    // The inspector reads the one selected clip, or says nothing is selected.
+                    let active = self.active_clip().cloned();
+                    let name = active
+                        .as_ref()
+                        .map(|clip| self.clip_name(clip))
+                        .unwrap_or_default();
+                    let detail = active
+                        .as_ref()
+                        .map(|clip| {
+                            format!(
+                                "{} · {}",
+                                self.track_name(clip.track_id),
+                                timecode(clip.start, self.project.fps)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let transform = active.as_ref().and_then(|clip| clip.transform);
+                    inspector::draw(
+                        ui,
+                        Inspector {
+                            palette: p,
+                            clip_name: &name,
+                            clip_detail: &detail,
+                            speed: active.as_ref().map(|clip| clip.speed as f32).unwrap_or(1.0),
+                            volume_db: active.as_ref().map(|clip| clip.gain_db as f32).unwrap_or(0.0),
+                            scale: transform.map(|t| t.scale as f32).unwrap_or(1.0),
+                            offset_x: transform.map(|t| (t.x * 1920.0).round() as i32).unwrap_or(0),
+                            offset_y: transform.map(|t| (t.y * 1080.0).round() as i32).unwrap_or(0),
+                        },
+                    );
+                }
             });
 
             // The splitter between the editor and the timeline.
@@ -258,29 +436,89 @@ impl App for EditroomApp {
                 self.timeline_height = (window_h - y).clamp(TIMELINE_MIN, ceiling);
             }
             {
-                let tracks: Vec<TrackHeader<'_>> = self
-                    .tracks
-                    .iter()
-                    .map(|row| TrackHeader {
-                        name: &row.name,
-                        kind: row.kind,
-                        muted: row.muted,
-                        solo: row.solo,
-                        locked: row.locked,
-                        hidden: row.hidden,
+                // The timeline's tracks, top row first: video bottom-up, then audio top-down.
+                let mut headers: Vec<TrackHeader<'_>> = Vec::new();
+                let mut names: Vec<String> = Vec::new();
+                for (index, track) in self.project.video_tracks.iter().rev().enumerate() {
+                    names.push(format!("V{}", self.project.video_tracks.len() - index));
+                }
+                for (index, _) in self.project.audio_tracks.iter().enumerate() {
+                    names.push(format!("A{}", index + 1));
+                }
+                let video_names = self.project.video_tracks.len();
+                for (index, track) in self.project.video_tracks.iter().rev().enumerate() {
+                    headers.push(TrackHeader {
+                        name: &names[index],
+                        kind: ClipKind::Video,
+                        muted: track.muted,
+                        solo: track.solo,
+                        locked: track.locked,
+                        hidden: track.hidden,
                         level: 0.0,
-                        volume_db: row.volume_db,
+                        volume_db: track.gain_db as f32,
+                    });
+                }
+                for (index, track) in self.project.audio_tracks.iter().enumerate() {
+                    headers.push(TrackHeader {
+                        name: &names[video_names + index],
+                        kind: ClipKind::Audio,
+                        muted: track.muted,
+                        solo: track.solo,
+                        locked: track.locked,
+                        hidden: track.hidden,
+                        level: 0.0,
+                        volume_db: track.gain_db as f32,
+                    });
+                }
+
+                let clip_names: Vec<String> = self
+                    .project
+                    .clips
+                    .iter()
+                    .map(|clip| self.clip_name(clip))
+                    .collect();
+                let clip_tracks: Vec<String> = self
+                    .project
+                    .clips
+                    .iter()
+                    .map(|clip| self.track_name(clip.track_id))
+                    .collect();
+                let clips: Vec<TimelineClip<'_>> = self
+                    .project
+                    .clips
+                    .iter()
+                    .zip(clip_names.iter())
+                    .zip(clip_tracks.iter())
+                    .map(|((clip, name), track)| TimelineClip {
+                        track,
+                        start: clip.start as f32,
+                        duration: clip.duration as f32,
+                        kind: EditroomApp::timeline_kind(clip.kind),
+                        name,
+                        speed: clip.speed as f32,
+                        selected: self.selection.contains(&clip.id),
+                        fade_in: clip.fade_in as f32,
+                        fade_out: clip.fade_out as f32,
+                        // A clip is offline when its project was opened from disk and the file it
+                        // names is no longer there. The sample project's media never existed.
+                        offline: self.path.is_some()
+                            && clip
+                                .asset_id
+                                .and_then(|id| self.project.asset(id))
+                                .is_some_and(|asset| !std::path::Path::new(asset.url()).exists()),
+                        gain_db: clip.gain_db as f32,
                     })
                     .collect();
+
                 timeline::draw(
                     ui,
                     self.timeline_height_for(window_h),
                     Timeline {
                         palette: p,
-                        tracks: &tracks,
-                        clips: &self.clips,
+                        tracks: &headers,
+                        clips: &clips,
                         seconds_visible: self.seconds_visible,
-                        playhead: self.playhead,
+                        playhead: time as f32,
                         snapping: self.snapping,
                         sticky: self.sticky,
                         skimming: self.skimming,
@@ -289,6 +527,170 @@ impl App for EditroomApp {
                 );
             }
         });
+    }
+}
+
+impl EditroomApp {
+    /// What the title bar shows: the project's file name, or "Untitled".
+    pub fn project_title(&self) -> String {
+        if let Some(label) = &self.project_label {
+            return label.clone();
+        }
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_owned())
+    }
+
+    /// A clip's name: its text when it is a title, else its asset's name.
+    pub fn clip_name(&self, clip: &ProjectClip) -> String {
+        if clip.kind == ProjectClipKind::Text {
+            return clip.text.string.clone();
+        }
+        clip.asset_id
+            .and_then(|id| self.project.asset(id))
+            .map(|asset| asset.name.clone())
+            .unwrap_or_else(|| "Clip".to_owned())
+    }
+
+    /// The clip playing at `time` on the highest video track that has one there, which is what the
+    /// viewer shows. Titles are skipped: they draw over the picture rather than being it.
+    pub fn picture_clip_at(&self, time: f64) -> Option<&ProjectClip> {
+        let mut best: Option<(&ProjectClip, usize)> = None;
+        for clip in &self.project.clips {
+            if !matches!(clip.kind, ProjectClipKind::Video | ProjectClipKind::Image) {
+                continue;
+            }
+            if time < clip.start || time >= clip.end() || clip.is_freeze() {
+                continue;
+            }
+            if clip.asset_id.is_none() {
+                continue;
+            }
+            let layer = self
+                .project
+                .video_tracks
+                .iter()
+                .position(|track| track.id == clip.track_id)
+                .unwrap_or(0);
+            if best.is_none_or(|(_, top)| layer >= top) {
+                best = Some((clip, layer));
+            }
+        }
+        best.map(|(clip, _)| clip)
+    }
+
+    /// Where in its source the clip is at `time` seconds on the timeline.
+    pub fn source_time_at(clip: &ProjectClip, time: f64) -> f64 {
+        let into = (time - clip.start).max(0.0) * clip.speed;
+        clip.source_start + into
+    }
+
+    /// Decodes the frame the playhead is on, if it is on a different one than last time. The
+    /// viewer is one frame of the picture, not a stream: at 1280 pixels on the long side ffmpeg
+    /// answers in tens of milliseconds, which is what makes scrubbing feel immediate.
+    pub fn ensure_frame(&mut self, time: f64) {
+        let Some(clip) = self.picture_clip_at(time) else {
+            if self.preview_frame.is_some() {
+                self.preview_frame = None;
+                self.preview_from = None;
+                self.frame_revision += 1;
+            }
+            return;
+        };
+        let source = EditroomApp::source_time_at(clip, time);
+        // Which frame of the source this is, so a scrub inside one frame does not decode again.
+        let frame_index = (source * clip.speed.max(1.0) * 1000.0).round() as i64;
+        let key = (clip.id, frame_index);
+        if self.preview_from == Some(key) {
+            return;
+        }
+        let Some(asset) = clip.asset_id.and_then(|id| self.project.asset(id)) else {
+            return;
+        };
+        let path = std::path::PathBuf::from(asset.url());
+        match crate::engine::frame_at(&path, source, 1280, 1280) {
+            Ok(rgba) => {
+                self.preview_frame = Some(rgba);
+                self.preview_from = Some(key);
+                self.frame_revision += 1;
+            }
+            Err(_) => {
+                // A file that cannot be read now leaves the viewer empty rather than stale.
+                if self.preview_frame.is_some() {
+                    self.preview_frame = None;
+                    self.preview_from = None;
+                    self.frame_revision += 1;
+                }
+            }
+        }
+    }
+
+    /// The text of the highest title playing at `time`, which the viewer draws over the picture.
+    pub fn title_at(&self, time: f64) -> String {
+        let mut best: Option<(&ProjectClip, usize)> = None;
+        for clip in &self.project.clips {
+            if clip.kind != ProjectClipKind::Text
+                || time < clip.start
+                || time >= clip.end()
+            {
+                continue;
+            }
+            // Video tracks are bottom-up, so a higher index is higher on screen.
+            let layer = self
+                .project
+                .video_tracks
+                .iter()
+                .position(|track| track.id == clip.track_id)
+                .unwrap_or(0);
+            if best.is_none_or(|(_, top)| layer >= top) {
+                best = Some((clip, layer));
+            }
+        }
+        best.map(|(clip, _)| clip.text.string.clone()).unwrap_or_default()
+    }
+
+    /// Opens a `.room` file, replacing the project.
+    pub fn open(&mut self, path: PathBuf) -> Result<(), crate::model::file::FileError> {
+        let document = crate::model::file::load(&path)?;
+        self.clock = Clock::new(document.project.fps);
+        self.project = document.project;
+        self.history.clear();
+        self.selection.clear();
+        self.media_selection = None;
+        self.dirty = false;
+        self.path = Some(path);
+        Ok(())
+    }
+
+    /// Saves the project, remembering where.
+    pub fn save(&mut self) -> Result<(), crate::model::file::FileError> {
+        let Some(path) = self.path.clone() else {
+            return Err(crate::model::file::FileError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the project has no file yet",
+            )));
+        };
+        crate::model::file::save(&path, &mut self.project)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Imports a file into the media panel, reading what it is first. Returns whether it was media.
+    pub fn import(&mut self, path: &std::path::Path) -> bool {
+        let kind = match crate::engine::probe(path) {
+            Ok(info) => info,
+            Err(_) => return false,
+        };
+        let asset = kind.to_asset();
+        let asset_id = asset.id;
+        self.history.mutate(&mut self.project, |project| {
+            project.assets.push(asset);
+        });
+        self.media_selection = Some(asset_id);
+        self.dirty = true;
+        true
     }
 }
 
@@ -301,4 +703,5 @@ pub fn palette_for(theme: AppTheme) -> Palette {
 fn _assert_theme_is_public() {
     let _ = theme::cpui_theme(Palette::DARK);
     let _ = Color::hex(0);
+    let _: Option<TrackKind> = None;
 }

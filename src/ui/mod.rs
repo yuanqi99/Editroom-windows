@@ -5,6 +5,7 @@ pub mod icons;
 pub mod inspector;
 pub mod library;
 pub mod preview;
+pub mod screen;
 pub mod splitter;
 pub mod timeline;
 pub mod title_bar;

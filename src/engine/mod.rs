@@ -8,7 +8,9 @@
 
 pub mod clock;
 pub mod frame;
+pub mod peaks;
 pub mod probe;
+pub mod strip;
 
 pub use clock::{Clock, simple_time, timecode};
 pub use frame::{MediaError, Rgba, fit, frame_at, thumbnail, waveform};

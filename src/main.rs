@@ -7,6 +7,8 @@ mod shot;
 mod theme;
 mod ui;
 
+use std::path::PathBuf;
+
 use cpui::Options;
 
 /// The window's design size; `design/redesign-mock.png` is 1560 × 1020 at 2×.
@@ -15,14 +17,16 @@ const WINDOW_H: f32 = 900.0;
 
 fn main() -> Result<(), cpui::Error> {
     let args: Vec<String> = std::env::args().collect();
+    let value_of = |flag: &str| {
+        args.iter()
+            .position(|argument| argument == flag)
+            .and_then(|at| args.get(at + 1))
+            .cloned()
+    };
 
     // `--probe <file>`: what ffprobe makes of a media file, without opening the editor.
-    if let Some(at) = args.iter().position(|a| a == "--probe") {
-        let Some(path) = args.get(at + 1) else {
-            eprintln!("usage: editroom --probe <file>");
-            return Ok(());
-        };
-        match engine::probe(std::path::Path::new(path)) {
+    if let Some(path) = value_of("--probe") {
+        match engine::probe(std::path::Path::new(&path)) {
             Ok(info) => println!(
                 "{} | {:.3}s | {}x{} @ {:.3} fps | audio {}",
                 info.name, info.duration, info.width, info.height, info.fps, info.has_audio
@@ -32,23 +36,40 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
 
+    // The project to edit: one from disk, or the design's sample edit.
+    let mut editor = match value_of("--open") {
+        Some(path) => {
+            let mut editor = app::EditroomApp::new();
+            if let Err(error) = editor.open(PathBuf::from(&path)) {
+                eprintln!("cannot open {path}: {error}");
+                return Ok(());
+            }
+            editor
+        }
+        None => app::EditroomApp::with_sample_project(),
+    };
+
+    // `--name <title>`: a title for the sample edit, which has no file to take one from.
+    if let Some(name) = value_of("--name") {
+        editor.project_label = Some(name);
+    }
+
+    // `--at <seconds>`: where the playhead starts, so a still can be compared at a known time.
+    if let Some(at) = value_of("--at").and_then(|text| text.parse::<f64>().ok()) {
+        editor.clock.seek(at);
+    }
+
     // `--shot <png>`: draw one frame into memory instead of opening a window, for comparing the
     // interface with the design.
-    if let Some(at) = args.iter().position(|a| a == "--shot") {
-        let path = args
-            .get(at + 1)
-            .cloned()
-            .unwrap_or_else(|| "shot.png".to_owned());
-        let mut app = app::EditroomApp::default();
-        app.viewport = Some((WINDOW_W, WINDOW_H));
+    if let Some(path) = value_of("--shot") {
+        editor.viewport = Some((WINDOW_W, WINDOW_H));
         let theme = theme::cpui_theme(theme::AppTheme::Dark.palette(true));
-        let snapshot = shot::render(&mut app, WINDOW_W, WINDOW_H, 2.0, theme);
+        let snapshot = shot::render(&mut editor, WINDOW_W, WINDOW_H, 2.0, theme);
         shot::write_png(&snapshot, &path).expect("a PNG");
         println!("wrote {path} ({}×{})", snapshot.width, snapshot.height);
         return Ok(());
     }
 
-    let app = app::EditroomApp::default();
     let options = Options::new("Editroom")
         .size(WINDOW_W, WINDOW_H)
         .min_size(960.0, 600.0)
@@ -59,5 +80,5 @@ fn main() -> Result<(), cpui::Error> {
             theme::cpui_theme(theme::Palette::LIGHT),
             theme::cpui_theme(theme::Palette::DARK),
         );
-    cpui::run(options, app)
+    cpui::run(options, editor)
 }
