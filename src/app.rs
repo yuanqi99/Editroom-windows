@@ -103,9 +103,12 @@ impl Default for EditroomApp {
                     selected: false,
                 },
             ],
+            // The model's order: video tracks bottom-up (V1 first, as `Project.videoTracks` has
+            // them), audio tracks top-down (A1 first). The timeline draws them from the top, so
+            // V2 ends up above V1 and A2 below A1.
             tracks: vec![
-                TrackRow { name: "V2".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
                 TrackRow { name: "V1".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
+                TrackRow { name: "V2".into(), kind: ClipKind::Video, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
                 TrackRow { name: "A1".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: -3.0 },
                 TrackRow { name: "A2".into(), kind: ClipKind::Audio, muted: false, solo: false, locked: false, hidden: false, volume_db: 0.0 },
             ],
