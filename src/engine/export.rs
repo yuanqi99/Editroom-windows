@@ -117,6 +117,11 @@ pub struct Settings {
     pub include_audio: bool,
     /// Export only this range, in timeline seconds; `None` writes the whole edit.
     pub range: Option<(f64, f64)>,
+    /// The shape to crop to; `Original` keeps the sequence's own frame with letterboxing.
+    pub shape: Shape,
+    /// Where the crop's centre sits, 0…1 across and down. `(0.5, 0.5)` is the middle.
+    /// (`Exporter.swift:22`, `reframe`.)
+    pub reframe: (f64, f64),
 }
 
 impl Settings {
@@ -132,6 +137,8 @@ impl Settings {
             loudness: None,
             include_audio: true,
             range: None,
+            shape: Shape::Original,
+            reframe: (0.5, 0.5),
         }
     }
 }
@@ -306,9 +313,27 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             continue;
         }
         let fade_out_start = (input.duration - input.fade_out).max(0.0);
+        // The picture is normalised to the output frame. The original shape keeps the whole frame
+        // and letterboxes it; any other shape fills the frame and crops, with `reframe` choosing
+        // which part of the picture survives. (`docs/spec-engine.md` §3.4.)
+        let geometry = match settings.shape {
+            Shape::Original => format!(
+                "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
+pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            ),
+            _ => {
+                let (rx, ry) = (
+                    settings.reframe.0.clamp(0.0, 1.0),
+                    settings.reframe.1.clamp(0.0, 1.0),
+                );
+                format!(
+                    "scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,\
+crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
+                )
+            }
+        };
         let mut chain = format!(
-            "[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
-pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.6},trim=0:{:.6},setpts=PTS-STARTPTS",
+            "[{index}:v]{geometry},setsar=1,fps={fps:.6},trim=0:{:.6},setpts=PTS-STARTPTS",
             input.duration
         );
         if input.fade_in > 0.0 {
@@ -360,16 +385,28 @@ volume={:.3}dB,atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
     }
     if settings.include_audio && !sound_labels.is_empty() {
         if sound_labels.len() == 1 {
-            graph.push(format!("[{}]anull[a]", sound_labels[0]));
+            graph.push(format!("[{}]anull[mix]", sound_labels[0]));
         } else {
             let mixed: String = sound_labels
                 .iter()
                 .map(|label| format!("[{label}]"))
                 .collect();
             graph.push(format!(
-                "{mixed}amix=inputs={}:duration=longest:dropout_transition=0,alimiter=limit=0.95[a]",
+                "{mixed}amix=inputs={}:duration=longest:dropout_transition=0,alimiter=limit=0.95[mix]",
                 sound_labels.len()
             ));
+        }
+        // The loudness target, applied to the mix. `loudnorm` in one pass is what ffmpeg offers
+        // that is closest to the BS.1770 meter and limiter the Swift exporter runs itself; the
+        // measurement afterwards says how close it got. (`docs/spec-engine.md` §3.5.)
+        match settings.loudness {
+            Some(target) => {
+                let target = target.clamp(-40.0, -5.0);
+                graph.push(format!(
+                    "[mix]loudnorm=I={target:.1}:TP=-1.5:LRA=11[a]"
+                ));
+            }
+            None => graph.push("[mix]anull[a]".into()),
         }
     }
 
@@ -424,8 +461,74 @@ volume={:.3}dB,atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
     })
 }
 
-/// Runs an export, calling `on_progress` with 0…1 as ffmpeg reports its position.
+/// What a file's sound measures, in the units a delivery spec talks about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    /// Integrated loudness, LUFS.
+    pub lufs: f64,
+    /// True peak, dBFS.
+    pub true_peak: f64,
+}
+
+/// Measures a file's integrated loudness and true peak with ffmpeg's EBU R128 filter, which is the
+/// BS.1770 meter the Swift exporter implements itself (`Engine/Loudness.swift:111`).
 ///
+/// Used after an export to report what actually landed, the way the original does
+/// (`docs/spec-engine.md` §3.5).
+pub fn measure_loudness(path: &Path) -> Result<Loudness, ExportError> {
+    let output = Command::new(ffmpeg())
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "ebur128=peak=true:framelog=quiet",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+    if !output.status.success() {
+        return Err(ExportError::Rejected(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .last()
+                .unwrap_or("")
+                .to_owned(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    parse_ebur128(&text).ok_or_else(|| ExportError::Rejected("no loudness summary".into()))
+}
+
+/// Reads the `Summary:` block `ebur128` prints at the end of its log.
+fn parse_ebur128(text: &str) -> Option<Loudness> {
+    let mut lufs = None;
+    let mut true_peak = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("I:") {
+            lufs = rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<f64>().ok());
+        }
+        if let Some(rest) = line.strip_prefix("Peak:") {
+            true_peak = rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<f64>().ok());
+        }
+    }
+    Some(Loudness {
+        lufs: lufs?,
+        true_peak: true_peak.unwrap_or(f64::NEG_INFINITY),
+    })
+}
+
+/// Runs an export, calling `on_progress` with 0…1 as ffmpeg reports its position.///
 /// ffmpeg's progress goes to stderr as `time=HH:MM:SS.xx`, which is read line by line while the
 /// process runs, so a long export can show how far along it is.
 pub fn run(plan: &Plan, mut on_progress: impl FnMut(f64)) -> Result<(), ExportError> {

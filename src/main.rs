@@ -61,7 +61,35 @@ fn main() -> Result<(), cpui::Error> {
 
     // `--export <file>`: write the edit with ffmpeg, no window involved.
     if let Some(path) = value_of("--export") {
-        let settings = engine::Settings::for_project(&editor.project, &path);
+        let mut settings = engine::Settings::for_project(&editor.project, &path);
+        if let Some(target) = value_of("--loudness").and_then(|text| text.parse::<f64>().ok()) {
+            settings.loudness = Some(target);
+        }
+        if let Some(shape) = value_of("--shape") {
+            settings.shape = match shape.as_str() {
+                "vertical" => engine::Shape::Vertical,
+                "square" => engine::Shape::Square,
+                "portrait" => engine::Shape::Portrait,
+                _ => engine::Shape::Original,
+            };
+            let (w, h) = settings.shape.size(
+                editor.project.width,
+                editor.project.height,
+                value_of("--height").and_then(|text| text.parse::<u32>().ok()),
+            );
+            settings.width = w;
+            settings.height = h;
+        }
+        if let Some(quality) = value_of("--quality") {
+            settings.quality = if quality == "web" {
+                engine::Quality::Web
+            } else {
+                engine::Quality::High
+            };
+        }
+        if value_of("--hevc").is_some() {
+            settings.codec = engine::Codec::Hevc;
+        }
         match engine::plan(&editor.project, &settings) {
             Ok(plan) => {
                 println!("{}", plan.command());
@@ -74,7 +102,18 @@ fn main() -> Result<(), cpui::Error> {
                     }
                 });
                 match outcome {
-                    Ok(()) => println!("wrote {}", plan.output.display()),
+                    Ok(()) => {
+                        println!("wrote {}", plan.output.display());
+                        if settings.loudness.is_some() {
+                            match engine::measure_loudness(&plan.output) {
+                                Ok(loudness) => println!(
+                                    "loudness {:.1} LUFS, true peak {:.1} dBFS",
+                                    loudness.lufs, loudness.true_peak
+                                ),
+                                Err(error) => eprintln!("cannot measure the result: {error}"),
+                            }
+                        }
+                    }
                     Err(error) => eprintln!("export failed: {error}"),
                 }
             }
