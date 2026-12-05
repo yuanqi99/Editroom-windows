@@ -1,11 +1,13 @@
 //! The tools an agent gets, and what each of them does to the cut.
 //!
 //! This is the Windows build's tool table (`docs/spec-engine.md` §8.4). The macOS app's 44 tools are
-//! all listed here, but only the ones that map onto something this build can already do are
-//! implemented: reading the project, cutting (place, move, trim, split, delete, ripple), tracks,
-//! clip properties, markers, the sequence, media import and probing, export, and undo. Every other
-//! §8 tool is answered with a plain "not implemented in the Windows build yet", naming the tool
-//! that covers it here where there is one — never with a made-up success.
+//! all listed here: 49 names are implemented — the 44 §8 tools except nine, plus the ones this build
+//! answers under its own names (`project_info`, `list_assets`, `set_project_settings`…) — and what is
+//! left answers with a plain "not implemented in the Windows build yet" naming what covers it,
+//! never with a made-up success.
+//!
+//! What the nine that are left need is something outside the project: speech recognition, a model
+//! that watches pictures, the network, or the app's own window.
 //!
 //! The tools take the same arguments the macOS ones do. Where the design left both spellings in the
 //! air, both are accepted: `gain_db` and `gainDB`, `clip_id` and `clipId`, `fade_in` and `fadeIn`.
@@ -18,11 +20,13 @@ use serde_json::{json, Value};
 use crate::engine;
 use crate::mcp::protocol::{
     prop_boolean, prop_choice, prop_integer, prop_number, prop_string, prop_strings, CallToolResult,
-    Tool,
+    Content, Tool,
 };
+use crate::mcp::retime;
 use crate::model::{
-    edit, file, Clip, ClipKind, History, Marker, MarkerTint, MediaAsset, MediaKind, Project, Rgba,
-    Seconds, Track, TrackKind, Uuid,
+    edit, file, AxisMove, Clip, ClipKind, ClipTransform, ColorGrade, History, Marker, MarkerTint,
+    MediaAsset, MediaKind, Project, Rgba, Seconds, SpeedRamp, TextOutline, TextShadow, Track,
+    TrackKind, Transition, TransitionKind, Uuid, ZoomMode, ZoomMove,
 };
 
 /// The `initialize` answer's `instructions`: what an agent needs to know before its first call.
@@ -32,9 +36,12 @@ Editroom is a video editor. Times are in seconds. Video tracks are V1, V2, … (
 higher tracks cover lower ones) and audio tracks are A1, A2, …. A video with sound is placed as a \
 linked pair: moving, trimming or deleting either moves both. Placing, moving or trimming a clip over \
 another on the same track overwrites what's underneath, as on the timeline. Start with project_info \
-and list_assets; export writes the cut to a file with ffmpeg. Every change is saved to the project \
-file at once and can be undone with undo. Sounds that go wrong come back as isError with a sentence \
-to act on; tools that this build has not ported yet say so plainly.";
+and list_assets; set_speed, set_speed_ramp, duplicate_clip, freeze_frame, reverse_clip and \
+detach_audio change how a clip plays, set_grade, set_transform, set_title_style and set_audio change \
+how it looks and sounds, and get_frame shows one frame of the cut. export writes the cut to a file \
+with ffmpeg. Every change is saved to the project file at once and can be undone with undo. Sounds \
+that go wrong come back as isError with a sentence to act on; tools that this build has not ported \
+yet say so plainly.";
 
 /// What the session says when a tool is in §8 but not in this build.
 const NOT_PORTED: &str = "not implemented in the Windows build yet";
@@ -54,8 +61,9 @@ pub struct EditorSession {
     pub path: Option<PathBuf>,
     /// What the project is called, taken from its file name.
     pub name: String,
-    /// Where the playhead is. Nothing plays here, but a seek is remembered for `project_info`.
-    pub playhead: Seconds,
+    /// The playhead. Nothing plays here — there is no window — but `playback` moves it and keeps it
+    /// moving, and `get_frame` starts from it, which is what the app's playhead is for.
+    pub clock: engine::Clock,
     /// The last export's answer, which `export_status` reports.
     pub last_export: Option<Value>,
 }
@@ -78,12 +86,13 @@ impl EditorSession {
                     document.project.assets.len(),
                     document.project.duration()
                 );
+                let fps = document.project.fps;
                 Ok(EditorSession {
                     project: document.project,
                     history: History::new(),
                     path: Some(path),
                     name,
-                    playhead: 0.0,
+                    clock: engine::Clock::new(fps),
                     last_export: None,
                 })
             }
@@ -94,7 +103,7 @@ impl EditorSession {
                     history: History::new(),
                     path: None,
                     name: "Untitled".to_owned(),
-                    playhead: 0.0,
+                    clock: engine::Clock::new(30.0),
                     last_export: None,
                 })
             }
@@ -136,44 +145,70 @@ pub fn call(session: &mut EditorSession, name: &str, args: &Value) -> CallToolRe
 fn run(session: &mut EditorSession, name: &str, args: &Value) -> Result<CallToolResult, String> {
     match name {
         // Reading.
-        "project_info" => Ok(CallToolResult::json(&project_json(session))),
+        "project_info" | "get_project" => Ok(CallToolResult::json(&project_json(session))),
         "list_tracks" => Ok(CallToolResult::json(&json!({ "tracks": track_rows(&session.project) }))),
         "list_clips" => list_clips(session, args),
         "list_assets" => Ok(CallToolResult::json(
             &json!({ "assets": asset_rows(&session.project) }),
         )),
+        "list_media" => Ok(list_media(session)),
         "list_markers" => Ok(CallToolResult::json(
             &json!({ "markers": marker_rows(&session.project) }),
         )),
+        "list_looks" => Ok(CallToolResult::json(&json!(retime::LOOKS))),
+        "get_frame" => get_frame(session, args),
         "export_status" => Ok(CallToolResult::json(&export_status(session))),
 
         // The cut.
         "add_clip" => add_clip(session, args),
+        "add_title" => add_title(session, args),
+        "add_solid" => add_solid(session, args),
         "move_clip" => move_clip(session, args),
         "trim_clip" => trim_clip(session, args),
         "split_clip" => split_clip(session, args),
         "delete_clips" => delete_clips(session, args),
         "ripple_delete" => ripple_delete(session, args),
+        "duplicate_clip" => duplicate_clip(session, args),
+        "freeze_frame" => freeze_frame(session, args),
+        "reverse_clip" => reverse_clip(session, args),
+        "detach_audio" => detach_audio(session, args),
+        "set_speed" => set_speed(session, args),
+        "set_speed_ramp" => set_speed_ramp(session, args),
         "set_clip_properties" => set_clip_properties(session, args),
+
+        // Look and sound on a clip.
+        "set_transform" => set_transform(session, args),
+        "set_grade" => set_grade(session, args),
+        "set_audio" => set_audio(session, args),
+        "set_transition" => set_transition(session, args),
+        "set_title_style" => set_title_style(session, args),
+        "set_solid_color" => set_solid_color(session, args),
 
         // Tracks and the sequence.
         "add_track" => add_track(session, args),
         "remove_track" => remove_track(session, args),
         "set_track" => set_track(session, args),
         "set_project_settings" => set_project_settings(session, args),
+        "set_sequence" => set_sequence(session, args),
 
-        // Markers.
+        // Markers, and the range an export writes.
         "add_marker" => add_marker(session, args),
+        "set_marker" => set_marker(session, args),
         "remove_marker" => remove_marker(session, args),
+        "delete_markers" => delete_markers(session, args),
+        "set_in_out" => set_in_out(session, args),
 
         // Media.
         "import_media" => import_media(session, args),
         "probe_media" => probe_media(session, args),
 
-        // Out, and back.
+        // Out, back, and the file.
         "export" => export(session, args),
+        "save_project" => save_project(session),
         "undo" => history_step(session, false),
         "redo" => history_step(session, true),
+        "history" => history_tool(session, args),
+        "playback" => playback(session, args),
 
         other => Err(unknown_tool(other)),
     }
@@ -192,13 +227,10 @@ fn unknown_tool(name: &str) -> String {
 /// The sentence a §8 tool that this build has not ported answers with.
 fn not_ported(name: &str) -> String {
     let instead = match name {
-        "get_project" => Some("project_info"),
-        "list_media" => Some("list_assets"),
-        "set_sequence" => Some("set_project_settings"),
-        "history" => Some("undo and redo"),
-        "set_marker" => Some("add_marker"),
-        "delete_markers" => Some("remove_marker"),
-        "set_speed" | "set_audio" => Some("set_clip_properties"),
+        "analyze_media" => Some("probe_media"),
+        "look_at_media" => Some("get_frame"),
+        "download_media" => Some("import_media"),
+        "set_effects" => Some("set_grade and set_transform"),
         _ => None,
     };
     match instead {
@@ -417,7 +449,7 @@ fn project_json(session: &EditorSession) -> Value {
             "hdr": project.is_hdr(),
             "duration": round3(project.duration()),
         },
-        "playhead": round3(session.playhead),
+        "playhead": round3(session.clock.time()),
         "tracks": track_rows(project),
         "clips": clip_rows(project, project.clips.iter().map(|clip| clip.id).collect()),
         "markers": marker_rows(project),
@@ -465,6 +497,7 @@ fn track_rows(project: &Project) -> Vec<Value> {
 
 fn clip_json(project: &Project, clip: &Clip) -> Value {
     let asset = clip.asset_id.and_then(|id| project.asset(id));
+    let track = project.track(clip.track_id);
     json!({
         "id": clip.id.to_string(),
         "name": clip_name(project, clip),
@@ -483,12 +516,120 @@ fn clip_json(project: &Project, clip: &Clip) -> Value {
         "color": colour_hex(clip.color),
         "text": clip.text.string,
         "online": asset.map(|asset| Path::new(&asset.path).exists()).unwrap_or(true),
-        "graded": clip.grade.is_some(),
+        "graded": clip.grade.as_ref().is_some_and(|grade| !grade.is_neutral()),
+        "grade": clip.grade.as_ref().map(grade_json),
+        "transform": clip.transform.as_ref().map(transform_json),
+        "ramp": clip.ramp.as_ref().map(ramp_json),
+        "freeze": clip.freeze == Some(true),
+        "reversed": clip.is_reversed(),
+        "style": title_style_json(clip),
         "transition": clip.transition_in.map(|transition| json!({
             "kind": transition.kind.label(),
             "duration": round3(transition.duration),
         })),
+        "duck_under": track.and_then(|track| track.duck_under).map(|id| track_name(project, id)),
+        "duck_db": track.map(|track| round3(track.duck_db)),
         "locked": project.is_locked(clip.track_id),
+    })
+}
+
+/// A grade as an answer shows it: every control, whether or not it changes anything.
+fn grade_json(grade: &ColorGrade) -> Value {
+    json!({
+        "look": grade.look,
+        "look_intensity": round3(grade.look_intensity),
+        "exposure": round3(grade.exposure),
+        "contrast": round3(grade.contrast),
+        "saturation": round3(grade.saturation),
+        "temperature": round3(grade.temperature),
+        "tint": round3(grade.tint),
+        "shadows_level": round3(grade.shadows_level),
+        "midtones_level": round3(grade.midtones_level),
+        "highlights_level": round3(grade.highlights_level),
+        "enabled": !grade.off,
+    })
+}
+
+fn zoom_mode_name(mode: ZoomMode) -> &'static str {
+    match mode {
+        ZoomMode::ZoomIn => "in",
+        ZoomMode::InOut => "inOut",
+        ZoomMode::ZoomOut => "out",
+    }
+}
+
+/// A transform as an answer shows it, with any zoom or move inside it.
+fn transform_json(transform: &ClipTransform) -> Value {
+    json!({
+        "scale": round3(transform.scale),
+        "x": round3(transform.x),
+        "y": round3(transform.y),
+        "zoom": transform.zoom.map(|zoom| json!({
+            "mode": zoom_mode_name(zoom.mode),
+            "from": zoom.from.map(round3),
+            "p1": round3(zoom.p1),
+            "p2": round3(zoom.p2),
+            "p3": round3(zoom.p3),
+            "p4": round3(zoom.p4),
+            "smooth": zoom.smooth,
+        })),
+        "x_move": transform.x_move.map(|axis| json!({
+            "mode": zoom_mode_name(axis.mode),
+            "from": round3(axis.from),
+            "p1": round3(axis.p1),
+            "p2": round3(axis.p2),
+            "p3": round3(axis.p3),
+            "p4": round3(axis.p4),
+            "smooth": axis.smooth,
+        })),
+        "y_move": transform.y_move.map(|axis| json!({
+            "mode": zoom_mode_name(axis.mode),
+            "from": round3(axis.from),
+            "p1": round3(axis.p1),
+            "p2": round3(axis.p2),
+            "p3": round3(axis.p3),
+            "p4": round3(axis.p4),
+            "smooth": axis.smooth,
+        })),
+    })
+}
+
+fn ramp_json(ramp: &SpeedRamp) -> Value {
+    json!({
+        "in_from": round3(ramp.in_from),
+        "in_to": round3(ramp.in_to),
+        "out_from": round3(ramp.out_from),
+        "out_to": round3(ramp.out_to),
+        "start_speed": round3(ramp.start_speed),
+        "end_speed": round3(ramp.end_speed),
+    })
+}
+
+/// A title's look, for the clips that have one.
+fn title_style_json(clip: &Clip) -> Value {
+    if clip.kind != ClipKind::Text {
+        return Value::Null;
+    }
+    let style = &clip.text;
+    json!({
+        "font": style.font_name,
+        "size": round3(style.size),
+        "bold": style.bold,
+        "color": colour_hex(style.color),
+        "x": round3(style.x),
+        "y": round3(style.y),
+        "outline": style.outline.map(|outline| json!({
+            "on": outline.on,
+            "color": colour_hex(outline.color),
+            "width": round3(outline.width),
+        })),
+        "shadow": style.shadow.map(|shadow| json!({
+            "on": shadow.on,
+            "color": colour_hex(shadow.color),
+            "opacity": round3(shadow.opacity),
+            "blur": round3(shadow.blur),
+            "distance": round3(shadow.distance),
+        })),
     })
 }
 
@@ -564,18 +705,20 @@ fn asset_rows(project: &Project) -> Vec<Value> {
         .collect()
 }
 
+fn marker_json(marker: &Marker) -> Value {
+    json!({
+        "id": marker.id.to_string(),
+        "time": round3(marker.time),
+        "name": marker.name,
+        "color": tint_name(marker.tint),
+    })
+}
+
 fn marker_rows(project: &Project) -> Vec<Value> {
     project
         .marker_list()
         .iter()
-        .map(|marker| {
-            json!({
-                "id": marker.id.to_string(),
-                "time": round3(marker.time),
-                "name": marker.name,
-                "color": tint_name(marker.tint),
-            })
-        })
+        .map(|marker| marker_json(marker))
         .collect()
 }
 
@@ -1261,12 +1404,28 @@ const STANDARD_FPS: [f64; 11] = [
     23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 100.0, 119.88, 120.0,
 ];
 
-/// `set_project_settings`: the sequence's size, rate and dynamic range. Refused while the sequence
-/// is locked, which is the app's own rule (`settingsLocked`).
+/// `set_project_settings` / `set_sequence`: the sequence's size, rate and dynamic range. Refused
+/// while the sequence is locked, which is the app's own rule (`settingsLocked`).
 fn set_project_settings(
     session: &mut EditorSession,
     args: &Value,
 ) -> Result<CallToolResult, String> {
+    let row = apply_sequence(session, args)?;
+    Ok(CallToolResult::json(&row))
+}
+
+/// `set_sequence`: the same change under the name §8.4 lists, answering just the four settings.
+fn set_sequence(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let row = apply_sequence(session, args)?;
+    Ok(CallToolResult::json(&json!({
+        "width": row["width"],
+        "height": row["height"],
+        "fps": row["fps"],
+        "hdr": row["hdr"],
+    })))
+}
+
+fn apply_sequence(session: &mut EditorSession, args: &Value) -> Result<Value, String> {
     if session.project.settings_locked {
         return Err(
             "The sequence is locked (settingsLocked); unlock it in the app first.".to_owned(),
@@ -1323,7 +1482,7 @@ fn set_project_settings(
             "settings_locked": project.settings_locked,
         })
     })?;
-    Ok(CallToolResult::json(&row))
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1693,6 +1852,1598 @@ fn history_step(session: &mut EditorSession, redo: bool) -> Result<CallToolResul
 }
 
 // ---------------------------------------------------------------------------------------------
+// Reading, the two ways §8.4 names it
+
+/// `list_media`: the library, with the folder each file came in and the analysis fields §8.4 lists.
+/// This build neither tags scenes nor transcribes speech, so those fields are there and empty rather
+/// than invented (`MCPTools.swift:150`).
+fn list_media(session: &EditorSession) -> CallToolResult {
+    let project = &session.project;
+    let rows: Vec<Value> = project
+        .assets
+        .iter()
+        .map(|asset| {
+            let mut row = asset_json(project, asset);
+            row["folder"] = json!(folder_label(&asset.path));
+            row["notes"] = Value::Null;
+            row["shows"] = json!([]);
+            row["speech"] = Value::Null;
+            row["says"] = Value::Null;
+            row
+        })
+        .collect();
+    CallToolResult::json(&json!({ "assets": rows }))
+}
+
+/// The folder a file sits in, named the way the media panel names it.
+fn folder_label(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `get_frame`: one picture of the cut at a time, written to a PNG and handed back as well.
+/// §8.4's macOS version renders the composition; this build decodes the frame of the file that is
+/// on screen, so a grade, a transform or a title laid over it is not in the picture — and the answer
+/// says which clip it came from, so an agent can tell.
+fn get_frame(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let project = &session.project;
+    if project.clips.is_empty() {
+        return Err("The timeline is empty.".to_owned());
+    }
+    let time = project.snap_frame(number(args, &["time"]).unwrap_or_else(|| session.clock.time()).max(0.0));
+    let Some(clip) = retime::picture_at(project, time) else {
+        return Err(format!(
+            "Nothing is on screen at {}s; the cut runs to {}s.",
+            round3(time),
+            round3(project.duration())
+        ));
+    };
+    let asset = clip
+        .asset_id
+        .and_then(|id| project.asset(id))
+        .ok_or_else(|| format!("The clip at {}s has no file behind it.", round3(time)))?;
+    let path = PathBuf::from(asset.url());
+    if !path.is_file() {
+        return Err(format!(
+            "{} isn't where the project says: {}",
+            asset.name,
+            path.display()
+        ));
+    }
+    let source = retime::frame_source_time(project, clip, time);
+    let picture = engine::frame_at(&path, source, 1280, 1280)
+        .map_err(|error| format!("Couldn't render a frame at {}s: {error}", round3(time)))?;
+    if picture.is_empty() {
+        return Err(format!("The frame at {}s came back empty.", round3(time)));
+    }
+    let png = retime::png_bytes(picture.width, picture.height, &picture.pixels);
+    let wanted = text_arg(args, &["path"]).map(PathBuf::from);
+    let file = wanted.unwrap_or_else(|| {
+        export_folder(project, session.path.as_deref()).join(format!(
+            "{}-frame-{:.3}.png",
+            sanitize_name(&session.name),
+            time
+        ))
+    });
+    if let Some(parent) = file.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&file, &png)
+        .map_err(|error| format!("cannot write {}: {error}", file.display()))?;
+
+    let body = json!({
+        "file": file.display().to_string(),
+        "time": round3(time),
+        "width": picture.width,
+        "height": picture.height,
+        "bytes": png.len(),
+        "clip_id": clip.id.to_string(),
+        "asset": asset.name,
+        "source_time": round3(source),
+    });
+    let mut answer = CallToolResult::json(&body);
+    // The picture itself too, so a client that can show an image does not have to open the file.
+    if png.len() <= 4 << 20 {
+        answer.content.push(Content::Image {
+            data: retime::base64(&png),
+            mime_type: "image/png".to_owned(),
+        });
+    }
+    Ok(answer)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Placing the two things that are not files
+
+/// A video track with nothing where `start…start + length` goes, searching from the top down.
+fn free_video_track(project: &Project, start: f64, length: f64, skip_bottom: bool) -> Option<Uuid> {
+    project
+        .video_tracks
+        .iter()
+        .skip(if skip_bottom { 1 } else { 0 })
+        .find(|track| {
+            !track.locked
+                && !track.hidden
+                && !project.clips.iter().any(|clip| {
+                    clip.track_id == track.id && clip.start < start + length && clip.end() > start
+                })
+        })
+        .map(|track| track.id)
+}
+
+/// `add_title`: words on a track above the picture (`MCPTools.swift:289`). Answers the clip it made.
+fn add_title(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let words = needs_text(args, &["text"], "text")?.trim().to_owned();
+    if words.is_empty() {
+        return Err("The title needs some text.".to_owned());
+    }
+    let fps = session.project.fps.max(1.0);
+    let start = session.project.snap_frame(number(args, &["start"]).unwrap_or(0.0).max(0.0));
+    let length = session
+        .project
+        .snap_frame(number(args, &["duration"]).unwrap_or(3.0).max(0.2))
+        .max(1.0 / fps);
+    let wanted = match text_arg(args, &["track"]) {
+        Some(name) => {
+            let track = track_by_name(&session.project, &name)
+                .ok_or_else(|| format!("There's no {name} in this project."))?;
+            if track_kind_of(&session.project, track) != Some(TrackKind::Video) {
+                return Err(format!("{name} is a sound track; a title needs a video one."));
+            }
+            Some(track)
+        }
+        None => None,
+    };
+    let added = change(session, |project| {
+        // Above the picture: the first video track after V1 that is free where the title goes, and
+        // a new one on top when none is.
+        let track = match wanted {
+            Some(track) => track,
+            None => free_video_track(project, start, length, true).unwrap_or_else(|| {
+                let track = Track::new(TrackKind::Video);
+                let id = track.id;
+                project.video_tracks.push(track);
+                id
+            }),
+        };
+        let mut clip = Clip::new(track, ClipKind::Text, start, length);
+        clip.text.string = words.clone();
+        let id = clip.id;
+        project.clips.push(clip);
+        edit::resolve_overlaps(project, id);
+        project
+            .clip(id)
+            .map(|kept| {
+                json!({
+                    "id": kept.id.to_string(),
+                    "track": track_name(project, kept.track_id),
+                    "start": round3(kept.start),
+                    "end": round3(kept.end()),
+                })
+            })
+            .unwrap_or(Value::Null)
+    })?;
+    Ok(CallToolResult::json(&json!({ "added": added })))
+}
+
+/// `add_solid`: a block of colour on the timeline (`MCPTools.swift:1535`).
+fn add_solid(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let colour = match text_arg(args, &["color", "colour"]) {
+        Some(text) => colour_of(&text)
+            .ok_or_else(|| format!("color is a hex colour like #000000, not {text}."))?,
+        None => Rgba::BLACK,
+    };
+    let fps = session.project.fps.max(1.0);
+    let start = session.project.snap_frame(number(args, &["start"]).unwrap_or(0.0).max(0.0));
+    let length = session
+        .project
+        .snap_frame(number(args, &["duration"]).unwrap_or(3.0).max(1.0 / fps))
+        .max(1.0 / fps);
+    let wanted = match text_arg(args, &["track"]) {
+        Some(name) => {
+            let track = track_by_name(&session.project, &name)
+                .ok_or_else(|| format!("There's no {name} in this project."))?;
+            if track_kind_of(&session.project, track) != Some(TrackKind::Video) {
+                return Err(format!("{name} is a sound track; a solid needs a video one."));
+            }
+            Some(track)
+        }
+        None => None,
+    };
+    let rows = change(session, |project| {
+        let track = match wanted {
+            Some(track) => track,
+            None => free_video_track(project, start, length, false).unwrap_or_else(|| {
+                let track = Track::new(TrackKind::Video);
+                let id = track.id;
+                project.video_tracks.push(track);
+                id
+            }),
+        };
+        let mut solid = Clip::new(track, ClipKind::Solid, start, length);
+        solid.color = colour;
+        let id = solid.id;
+        project.clips.push(solid);
+        edit::resolve_overlaps(project, id);
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `set_solid_color`: the fill of a solid (`MCPTools.swift:1555`).
+fn set_solid_color(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if clip.kind != ClipKind::Solid {
+        return Err(format!(
+            "{} isn't a solid; its look comes from the grade or its file.",
+            clip_name(&session.project, &clip)
+        ));
+    }
+    let colour = needs_text(args, &["color", "colour"], "color")?;
+    let colour = colour_of(&colour)
+        .ok_or_else(|| format!("color is a hex colour like #000000, not {colour}."))?;
+    let rows = change(session, |project| {
+        if let Some(editing) = project.clip_mut(id) {
+            editing.color = colour;
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// More of the cut
+
+/// `duplicate_clip`: a copy of the clip and anything linked to it, laid where asked — or right after
+/// the original when no place is given (`MCPTools.swift:1493`).
+fn duplicate_clip(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    if session.project.clip(id).is_none() {
+        return Err(format!("No clip with id {id}; list_clips lists them."));
+    }
+    let group = linked_unlocked(&session.project, id);
+    if group.is_empty() {
+        return Err("That clip is on a locked track.".to_owned());
+    }
+    let originals: Vec<Clip> = group
+        .iter()
+        .filter_map(|id| session.project.clip(*id).cloned())
+        .collect();
+    let first = originals
+        .iter()
+        .map(|clip| clip.start)
+        .fold(f64::INFINITY, f64::min);
+    let last = originals
+        .iter()
+        .map(|clip| clip.end())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let at = session.project.snap_frame(number(args, &["start"]).unwrap_or(last).max(0.0));
+    let rows = change(session, |project| {
+        let mut links: Vec<(Uuid, Uuid)> = Vec::new();
+        let mut copies: Vec<Uuid> = Vec::new();
+        for original in &originals {
+            let mut copy = original.clone();
+            copy.id = Uuid::new();
+            if let Some(link) = copy.link_id {
+                // The copy is linked to its own sound, not to the original's.
+                let shared = match links.iter().find(|(old, _)| *old == link) {
+                    Some((_, new)) => *new,
+                    None => {
+                        let new = Uuid::new();
+                        links.push((link, new));
+                        new
+                    }
+                };
+                copy.link_id = Some(shared);
+            }
+            copy.start = at + (original.start - first);
+            copies.push(copy.id);
+            project.clips.push(copy);
+        }
+        for id in &copies {
+            edit::resolve_overlaps(project, *id);
+        }
+        clip_rows(project, copies)
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `freeze_frame`: the frame at `at` held for `seconds`, cut in and the rest of the track moved over
+/// to make room (`MCPTools.swift:1441`).
+fn freeze_frame(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if clip.kind != ClipKind::Video || clip.is_freeze() {
+        return Err("Freeze frames are made from a video clip.".to_owned());
+    }
+    let fps = session.project.fps.max(1.0);
+    let at = session
+        .project
+        .snap_frame(number(args, &["at"]).unwrap_or(clip.start + clip.duration / 2.0));
+    if at <= clip.start || at >= clip.end() {
+        return Err(format!(
+            "at has to be inside the clip ({}–{}s).",
+            round3(clip.start),
+            round3(clip.end())
+        ));
+    }
+    let hold = number(args, &["seconds"]).unwrap_or(2.0).max(1.0 / fps);
+    let mut source = retime::source_time(&clip, at);
+    if clip.plays_backwards() {
+        if let Some(length) = clip
+            .asset_id
+            .and_then(|asset| session.project.asset(asset))
+            .map(|asset| asset.duration)
+        {
+            source = (length - source - 0.001).max(0.0);
+        }
+    }
+    let made = Uuid::new();
+    let track = clip.track_id;
+    let asset = clip.asset_id;
+    let grade = clip.grade.clone();
+    let transform = clip.transform;
+    let rows = change(session, |project| {
+        // Cut the clip where the freeze goes, so the frames after it can slide over.
+        let group = linked_unlocked(project, id);
+        edit::split(project, &group, at);
+        let tracks: Vec<Uuid> = group
+            .iter()
+            .filter_map(|id| project.clip(*id).map(|clip| clip.track_id))
+            .collect();
+        // Everything from the cut onwards moves along, and so does anything linked to it — but only
+        // what is at or after the cut: the halves on the other side of it stay where they are.
+        let mut moving: Vec<Uuid> = project
+            .clips
+            .iter()
+            .filter(|clip| tracks.contains(&clip.track_id) && clip.start >= at - 1e-6)
+            .map(|clip| clip.id)
+            .collect();
+        let links: Vec<Uuid> = moving
+            .iter()
+            .filter_map(|id| project.clip(*id).and_then(|clip| clip.link_id))
+            .collect();
+        for clip in &project.clips {
+            if clip.start >= at - 1e-6
+                && clip.link_id.is_some_and(|link| links.contains(&link))
+                && !moving.contains(&clip.id)
+            {
+                moving.push(clip.id);
+            }
+        }
+        moving.retain(|id| {
+            project
+                .clip(*id)
+                .is_some_and(|clip| !project.is_locked(clip.track_id))
+        });
+        for id in &moving {
+            if let Some(clip) = project.clip_mut(*id) {
+                clip.start += hold;
+            }
+        }
+        let mut frozen = Clip::new(track, ClipKind::Video, at, hold);
+        frozen.id = made;
+        frozen.asset_id = asset;
+        frozen.source_start = source;
+        frozen.freeze = Some(true);
+        frozen.grade = grade.clone();
+        frozen.transform = transform;
+        project.clips.push(frozen);
+        edit::resolve_overlaps(project, made);
+        for id in &moving {
+            edit::resolve_overlaps(project, *id);
+        }
+        clip_rows(project, vec![made])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `reverse_clip`: play a clip and its sound backwards, and back the other way when it already is
+/// (`MCPTools.swift:1467`).
+fn reverse_clip(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if !clip.plays_source() || clip.reversed_from.is_some() {
+        return Err("Only video and sound from a file can be reversed.".to_owned());
+    }
+    let group = linked_unlocked(&session.project, id);
+    if group.is_empty() {
+        return Err("That clip is on a locked track.".to_owned());
+    }
+    let backwards = !clip.plays_backwards();
+    let rows = change(session, |project| {
+        for id in &group {
+            let Some(current) = project.clip(*id).cloned() else {
+                continue;
+            };
+            if !current.plays_source() || current.reversed_from.is_some() {
+                continue;
+            }
+            let Some(length) = current
+                .asset_id
+                .and_then(|asset| project.asset(asset))
+                .map(|asset| asset.duration)
+            else {
+                continue;
+            };
+            let start = current.source_start;
+            let span = retime::source_length(&current);
+            if let Some(editing) = project.clip_mut(*id) {
+                // The same footage, measured from the other end of the file.
+                editing.source_start = (length - (start + span)).max(0.0);
+                editing.ramp = current.ramp.map(|ramp| retime::mirrored_ramp(&ramp, length));
+                editing.reversed = if backwards { Some(true) } else { None };
+            }
+        }
+        clip_rows(project, group.clone())
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `detach_audio`: a video's sound as a clip of its own.
+///
+/// A picture and its sound that came in together are already two clips sharing a `linkID`, so
+/// "detach" there means what it means in the app: break the link, and each one is free to move
+/// (`MCPTools.swift:1486`). When the picture has *no* sound clip beside it — the sound was deleted,
+/// or the file was placed picture-only — the sound is made from the file, on a free audio track, and
+/// linked to the picture so the two still travel together.
+fn detach_audio(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if clip.kind == ClipKind::Audio {
+        return Err(format!(
+            "{} is sound already; there is nothing to detach.",
+            clip_name(&session.project, &clip)
+        ));
+    }
+    if clip.kind != ClipKind::Video {
+        return Err(format!(
+            "{} has no sound to detach.",
+            clip_name(&session.project, &clip)
+        ));
+    }
+    // A partner already exists: this is a link to break.
+    let partners: Vec<Uuid> = match clip.link_id {
+        Some(link) => session
+            .project
+            .clips
+            .iter()
+            .filter(|other| other.id != id && other.link_id == Some(link))
+            .map(|other| other.id)
+            .collect(),
+        None => Vec::new(),
+    };
+    if !partners.is_empty() {
+        let group = linked_unlocked(&session.project, id);
+        let rows = change(session, |project| {
+            for id in &group {
+                if let Some(editing) = project.clip_mut(*id) {
+                    editing.link_id = None;
+                }
+            }
+            clip_rows(project, group.clone())
+        })?;
+        return Ok(CallToolResult::json(
+            &json!({ "clips": rows, "note": "The sound is a clip of its own now: the link is broken." }),
+        ));
+    }
+
+    // No partner: make the sound from the file the picture plays.
+    let asset = clip
+        .asset_id
+        .and_then(|asset| session.project.asset(asset))
+        .cloned()
+        .ok_or_else(|| format!("{} has no file to take sound from.", clip_name(&session.project, &clip)))?;
+    if !asset.has_audio {
+        return Err(format!("{} has no sound to detach.", asset.name));
+    }
+    let start = clip.start;
+    let length = clip.duration;
+    let link = clip.link_id.unwrap_or_else(Uuid::new);
+    let made = Uuid::new();
+    let source_start = clip.source_start;
+    let speed = clip.speed;
+    let rows = change(session, |project| {
+        let track = free_audio_track(project, start, length)
+            .or_else(|| project.audio_tracks.iter().find(|track| !track.locked).map(|track| track.id))
+            .unwrap_or_else(|| {
+                let track = Track::new(TrackKind::Audio);
+                let id = track.id;
+                project.audio_tracks.push(track);
+                id
+            });
+        let mut sound = Clip::new(track, ClipKind::Audio, start, length);
+        sound.id = made;
+        sound.asset_id = Some(asset.id);
+        sound.source_start = source_start;
+        sound.speed = speed;
+        sound.link_id = Some(link);
+        if let Some(picture) = project.clip_mut(id) {
+            picture.link_id = Some(link);
+        }
+        project.clips.push(sound);
+        edit::resolve_overlaps(project, made);
+        clip_rows(project, vec![id, made])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Speed
+
+/// `set_speed`: how fast a clip plays, keeping the same part of the file, so its length follows
+/// (`MCPTools.swift:351`, `Project.swift:850`).
+fn set_speed(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if !clip.plays_source() {
+        return Err(format!(
+            "{} is a {} clip: only video and sound from a file have a speed.",
+            clip_name(&session.project, &clip),
+            clip_kind_name(clip.kind)
+        ));
+    }
+    let speed = number(args, &["speed"])
+        .ok_or_else(|| "speed is needed (1 is normal).".to_owned())?
+        .clamp(0.05, 100.0);
+    let ids = linked_unlocked(&session.project, id);
+    if ids.is_empty() {
+        return Err("That clip is on a locked track.".to_owned());
+    }
+    let rows = change(session, |project| {
+        retime::retime(project, &ids, |edited| edited.speed = speed);
+        clip_rows(project, ids.clone())
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `set_speed_ramp`: a speed that changes across a clip — `from`/`to` are where in the file the
+/// ramps sit, `around` the speed outside them — or `points`, four fractions across the clip, for the
+/// ramp drawn in the inspector (`MCPTools.swift:409`, `SpeedRamp.drawn`).
+fn set_speed_ramp(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if !clip.plays_source() {
+        return Err(format!(
+            "{} is a {} clip: only video and sound from a file have a speed.",
+            clip_name(&session.project, &clip),
+            clip_kind_name(clip.kind)
+        ));
+    }
+    let ids = linked_unlocked(&session.project, id);
+    if ids.is_empty() {
+        return Err("That clip is on a locked track.".to_owned());
+    }
+    if flag(args, &["remove"]).unwrap_or(false) {
+        let rows = change(session, |project| {
+            retime::retime(project, &ids, |edited| edited.ramp = None);
+            clip_rows(project, ids.clone())
+        })?;
+        return Ok(CallToolResult::json(&json!({ "clips": rows })));
+    }
+    let speed = number(args, &["speed"])
+        .ok_or_else(|| "speed is needed (or remove: true).".to_owned())?
+        .clamp(0.05, 100.0);
+    let s0 = clip.source_start;
+    let footage = retime::source_length(&clip).max(1e-6);
+    let s1 = s0 + footage;
+    let ease = number(args, &["ease"]).map(|value| value.max(0.04)).unwrap_or(0.4);
+    let around = number(args, &["around"]).unwrap_or(1.0).clamp(0.05, 100.0);
+    let from = number(args, &["from"]).map(|value| value.clamp(s0, s1));
+    let to = number(args, &["to"]).map(|value| value.clamp(from.unwrap_or(s0), s1));
+    if from.is_none() && to.is_none() && get(args, &["points"]).is_none() {
+        return Err(
+            "Give from and/or to (seconds in the file), points, or remove: true. For one speed throughout, use set_speed."
+                .to_owned(),
+        );
+    }
+    let fraction = |seconds: f64| ((seconds - s0) / footage).clamp(0.0, 1.0);
+    let mut points = (0.0_f64, 0.0_f64, 1.0_f64, 1.0_f64);
+    if let Some(from) = from {
+        if from > s0 + 1e-3 {
+            points.0 = fraction(from - ease);
+            points.1 = fraction(from);
+        }
+    }
+    if let Some(to) = to {
+        if to < s1 - 1e-3 {
+            points.2 = fraction(to);
+            points.3 = fraction(to + ease);
+        }
+    }
+    if let Some(four) = get(args, &["points"]).and_then(Value::as_array) {
+        if four.len() != 4 {
+            return Err("points is four fractions across the clip, like [0, 0.25, 0.75, 1].".to_owned());
+        }
+        let at = |index: usize| four[index].as_f64().map(|value| value.clamp(0.0, 1.0));
+        if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (at(0), at(1), at(2), at(3)) {
+            points = (p1, p2, p3, p4);
+        }
+    }
+    if points.1 - points.0 < 0.001 && points.3 - points.2 < 0.001 {
+        return Err(format!(
+            "That ramp would sit outside the clip: from and to should be inside its part of the file ({:.2}–{:.2}s).",
+            s0, s1
+        ));
+    }
+    let start_speed = number(args, &["start_speed", "startSpeed"])
+        .unwrap_or(around)
+        .clamp(0.05, 100.0);
+    let end_speed = number(args, &["end_speed", "endSpeed"])
+        .unwrap_or(around)
+        .clamp(0.05, 100.0);
+    let rows = change(session, |project| {
+        retime::retime(project, &ids, |edited| {
+            // Each clip ramps over its own footage, so the points are measured per clip.
+            let begin = edited.source_start;
+            let end = begin + retime::source_length(edited).max(1e-6);
+            edited.speed = speed;
+            edited.ramp = retime::drawn_ramp(begin, end, points, start_speed, end_speed, edited.speed);
+        });
+        clip_rows(project, ids.clone())
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Look
+
+/// A transform that changes nothing: the whole frame, centred (Swift's `ClipTransform()`).
+///
+/// Written out here because the model's `Default` is the decode-time fallback (scale 0) rather than
+/// the app's own starting point (`ZoomMove.swift:159`).
+fn whole_frame() -> ClipTransform {
+    ClipTransform {
+        scale: 1.0,
+        x: 0.0,
+        y: 0.0,
+        zoom: None,
+        x_move: None,
+        y_move: None,
+    }
+}
+
+fn is_whole_frame(transform: &ClipTransform) -> bool {
+    transform.scale == 1.0
+        && transform.x == 0.0
+        && transform.y == 0.0
+        && transform.zoom.is_none()
+        && transform.x_move.is_none()
+        && transform.y_move.is_none()
+}
+
+/// A colour grade that changes nothing, with its look at full strength (Swift's `ColorGrade()`).
+fn no_grade() -> ColorGrade {
+    let mut grade = ColorGrade::default();
+    grade.look_intensity = 1.0;
+    grade
+}
+
+fn zoom_mode_of(text: &str) -> Option<ZoomMode> {
+    match text.trim() {
+        "in" => Some(ZoomMode::ZoomIn),
+        "in_out" | "inOut" | "inout" => Some(ZoomMode::InOut),
+        "out" => Some(ZoomMode::ZoomOut),
+        _ => None,
+    }
+}
+
+/// A zoom of `mode` over a clip `length` seconds long: each move a quarter of the clip, between half
+/// a second and two (`ZoomMove.swift:34`).
+fn zoom_starter(mode: ZoomMode, length: f64) -> ZoomMove {
+    let span = (length * 0.25).max(0.5).min(2.0).min(length / 2.0);
+    let (p1, p2, p3, p4) = match mode {
+        ZoomMode::ZoomIn => (0.0, span, length, length),
+        ZoomMode::ZoomOut => (0.0, 0.0, length - span, length),
+        ZoomMode::InOut => (0.0, span, length - span, length),
+    };
+    ZoomMove {
+        mode,
+        from: None,
+        p1,
+        p2,
+        p3,
+        p4,
+        smooth: true,
+    }
+}
+
+/// Keeps a zoom inside its clip and in order (`ZoomMove.swift:69`).
+fn fit_zoom(zoom: &mut ZoomMove, length: f64) {
+    let keep = |value: f64| value.clamp(0.0, length);
+    zoom.p1 = keep(zoom.p1);
+    zoom.p2 = keep(zoom.p2).max(zoom.p1);
+    zoom.p3 = keep(zoom.p3).max(zoom.p2);
+    zoom.p4 = keep(zoom.p4).max(zoom.p3);
+}
+
+fn fit_axis(axis: &mut AxisMove, length: f64) {
+    let keep = |value: f64| value.clamp(0.0, length);
+    axis.p1 = keep(axis.p1);
+    axis.p2 = keep(axis.p2).max(axis.p1);
+    axis.p3 = keep(axis.p3).max(axis.p2);
+    axis.p4 = keep(axis.p4).max(axis.p3);
+}
+
+/// Keeps a picture bigger than the frame inside it (`ZoomMove.swift:216`).
+fn clamp_offsets(transform: &mut ClipTransform) {
+    if transform.scale <= 1.001 {
+        return;
+    }
+    let reach = (transform.scale - 1.0) / 2.0;
+    transform.x = transform.x.clamp(-reach, reach);
+    transform.y = transform.y.clamp(-reach, reach);
+    if let Some(mut axis) = transform.x_move {
+        axis.from = axis.from.clamp(-reach, reach);
+        transform.x_move = Some(axis);
+    }
+    if let Some(mut axis) = transform.y_move {
+        axis.from = axis.from.clamp(-reach, reach);
+        transform.y_move = Some(axis);
+    }
+}
+
+/// One axis move, from the `x_…` / `y_…` arguments (`MCPTools.swift:1319`).
+fn parse_axis_move(
+    args: &Value,
+    prefix: &str,
+    focus_key: &str,
+    existing: Option<AxisMove>,
+    scale: f64,
+    length: f64,
+) -> Result<Option<AxisMove>, String> {
+    let key = |suffix: &str| format!("{prefix}_{suffix}");
+    let explicit_mode = text_arg(args, &[key("move").as_str()]);
+    let from_start = number(args, &[key("from").as_str()]);
+    let from_focus = number(args, &[focus_key])
+        .map(|value| (-(value.clamp(0.0, 1.0) - 0.5) * scale).clamp(-5.0, 5.0));
+    let from = from_focus.or(from_start).map(|value| value.clamp(-5.0, 5.0));
+    let smooth = flag(args, &[key("smooth").as_str()]);
+    let seconds = number(args, &[key("seconds").as_str()]);
+    let start = number(args, &[key("start").as_str()]);
+    let mode_text = explicit_mode.clone().or_else(|| {
+        (from.is_some() && existing.is_none()).then(|| "in".to_owned())
+    });
+    let span_of = |mode: ZoomMode, wanted: Option<f64>, fallback: f64| match wanted {
+        Some(value) => value.clamp(
+            0.05,
+            if mode == ZoomMode::InOut {
+                length / 2.0
+            } else {
+                length
+            },
+        ),
+        None => fallback,
+    };
+    if let Some(mode_text) = mode_text {
+        if mode_text.trim() == "off" {
+            return Ok(None);
+        }
+        let Some(mode) = zoom_mode_of(&mode_text) else {
+            return Err(format!(
+                "{prefix}_move is in, in_out, out or off, not {mode_text}."
+            ));
+        };
+        let start_offset = from.or(existing.map(|move_| move_.from)).unwrap_or(0.0);
+        let template = zoom_starter(mode, length);
+        let mut move_ = AxisMove {
+            mode,
+            from: start_offset,
+            p1: template.p1,
+            p2: template.p2,
+            p3: template.p3,
+            p4: template.p4,
+            smooth: template.smooth,
+        };
+        // A move begun from an explicit `from` in `in` mode runs the whole clip by default.
+        let fallback = if explicit_mode.is_none() && mode == ZoomMode::ZoomIn {
+            length
+        } else if move_.p2 - move_.p1 > 0.0 {
+            move_.p2 - move_.p1
+        } else {
+            move_.p4 - move_.p3
+        };
+        let span = span_of(mode, seconds, fallback);
+        match mode {
+            ZoomMode::ZoomIn => {
+                move_.p1 = start.unwrap_or(0.0);
+                move_.p2 = move_.p1 + span;
+                move_.p3 = length;
+                move_.p4 = length;
+            }
+            ZoomMode::ZoomOut => {
+                move_.p1 = 0.0;
+                move_.p2 = 0.0;
+                move_.p3 = start.unwrap_or(length - span);
+                move_.p4 = move_.p3 + span;
+            }
+            ZoomMode::InOut => {
+                move_.p1 = start.unwrap_or(0.0);
+                move_.p2 = move_.p1 + span;
+                move_.p3 = move_.p2.max(length - span);
+                move_.p4 = length;
+            }
+        }
+        move_.smooth = smooth.or(existing.map(|move_| move_.smooth)).unwrap_or(true);
+        fit_axis(&mut move_, length);
+        return Ok(Some(move_));
+    }
+    let Some(mut current) = existing else {
+        return Ok(None);
+    };
+    if let Some(from) = from {
+        current.from = from;
+    }
+    if let Some(smooth) = smooth {
+        current.smooth = smooth;
+    }
+    if seconds.is_some() || start.is_some() {
+        let fallback = if current.mode == ZoomMode::ZoomOut {
+            current.p4 - current.p3
+        } else {
+            current.p2 - current.p1
+        };
+        let span = span_of(current.mode, seconds, fallback);
+        match current.mode {
+            ZoomMode::ZoomIn => {
+                current.p1 = start.unwrap_or(current.p1);
+                current.p2 = current.p1 + span;
+                current.p3 = length;
+                current.p4 = length;
+            }
+            ZoomMode::ZoomOut => {
+                current.p1 = 0.0;
+                current.p2 = 0.0;
+                current.p3 = start.unwrap_or(length - span);
+                current.p4 = current.p3 + span;
+            }
+            ZoomMode::InOut => {
+                current.p1 = start.unwrap_or(current.p1);
+                current.p2 = current.p1 + span;
+                current.p3 = current.p2.max(length - span);
+                current.p4 = length;
+            }
+        }
+        fit_axis(&mut current, length);
+    }
+    Ok(Some(current))
+}
+
+/// `set_transform`: scale, position, a push-in, and X/Y moves (`MCPTools.swift:1269`).
+fn set_transform(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if !clip.is_transformable() {
+        return Err(match clip.kind {
+            ClipKind::Text => "Titles are placed with set_title_style.".to_owned(),
+            ClipKind::Audio => "Sound has no picture to move.".to_owned(),
+            _ => format!("{} has no picture to move.", clip_name(&session.project, &clip)),
+        });
+    }
+    let length = clip.duration;
+    let mut transform = if flag(args, &["reset"]).unwrap_or(false) {
+        whole_frame()
+    } else {
+        clip.transform.unwrap_or_else(whole_frame)
+    };
+    if let Some(scale) = number(args, &["scale"]) {
+        transform.scale = scale.clamp(0.05, 10.0);
+    }
+    if let Some(x) = number(args, &["x"]) {
+        transform.x = x.clamp(-5.0, 5.0);
+    }
+    if let Some(y) = number(args, &["y"]) {
+        transform.y = y.clamp(-5.0, 5.0);
+    }
+    match text_arg(args, &["zoom"]).as_deref().map(str::trim) {
+        Some("off") => transform.zoom = None,
+        Some(text) => {
+            let mode = zoom_mode_of(text)
+                .ok_or_else(|| format!("zoom is in, in_out, out or off, not {text}."))?;
+            if number(args, &["scale"]).is_none() && transform.scale <= 1.01 {
+                // A push-in with nowhere to push from: two-to-one is the inspector's own guess.
+                transform.scale = 2.0;
+            }
+            let mut move_ = zoom_starter(mode, length);
+            let default_span = if move_.p2 - move_.p1 > 0.0 {
+                move_.p2 - move_.p1
+            } else {
+                move_.p4 - move_.p3
+            };
+            let span = match number(args, &["zoom_seconds"]) {
+                Some(value) => value.clamp(
+                    0.05,
+                    if mode == ZoomMode::InOut {
+                        length / 2.0
+                    } else {
+                        length
+                    },
+                ),
+                None => default_span,
+            };
+            let start = number(args, &["zoom_start"]);
+            match mode {
+                ZoomMode::ZoomIn => {
+                    move_.p1 = start.unwrap_or(0.0);
+                    move_.p2 = move_.p1 + span;
+                    move_.p3 = length;
+                    move_.p4 = length;
+                }
+                ZoomMode::ZoomOut => {
+                    move_.p1 = 0.0;
+                    move_.p2 = 0.0;
+                    move_.p3 = start.unwrap_or(length - span);
+                    move_.p4 = move_.p3 + span;
+                }
+                ZoomMode::InOut => {
+                    move_.p1 = start.unwrap_or(0.0);
+                    move_.p2 = move_.p1 + span;
+                    move_.p3 = move_.p2.max(length - span);
+                    move_.p4 = length;
+                }
+            }
+            if let Some(smooth) = flag(args, &["zoom_smooth"]) {
+                move_.smooth = smooth;
+            }
+            if let Some(from) = number(args, &["zoom_from"]) {
+                let from = from.clamp(0.05, 10.0);
+                move_.from = if (from - 1.0).abs() < 1e-4 { None } else { Some(from) };
+            }
+            fit_zoom(&mut move_, length);
+            transform.zoom = Some(move_);
+        }
+        None => {
+            if let (Some(smooth), Some(mut zoom)) = (flag(args, &["zoom_smooth"]), transform.zoom) {
+                zoom.smooth = smooth;
+                transform.zoom = Some(zoom);
+            }
+            if let (Some(from), Some(mut zoom)) = (number(args, &["zoom_from"]), transform.zoom) {
+                let from = from.clamp(0.05, 10.0);
+                zoom.from = if (from - 1.0).abs() < 1e-4 { None } else { Some(from) };
+                transform.zoom = Some(zoom);
+            }
+        }
+    }
+    // A point to frame: the picture moves so that point is centred.
+    if let Some(focus) = number(args, &["focus_x"]) {
+        transform.x = (-(focus.clamp(0.0, 1.0) - 0.5) * transform.scale).clamp(-5.0, 5.0);
+    }
+    if let Some(focus) = number(args, &["focus_y"]) {
+        transform.y = (-(focus.clamp(0.0, 1.0) - 0.5) * transform.scale).clamp(-5.0, 5.0);
+    }
+    transform.x_move = parse_axis_move(args, "x", "from_focus_x", transform.x_move, transform.scale, length)?;
+    transform.y_move = parse_axis_move(args, "y", "from_focus_y", transform.y_move, transform.scale, length)?;
+    clamp_offsets(&mut transform);
+    let stored = if is_whole_frame(&transform) { None } else { Some(transform) };
+    let rows = change(session, |project| {
+        if let Some(editing) = project.clip_mut(id) {
+            editing.transform = stored;
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `set_grade`: a look, five basic adjustments and the three levels, on one or more picture clips
+/// (`MCPTools.swift:457`).
+///
+/// This build records the grade; the export does not bake it into the file yet, which is why the
+/// answer says `"baked": false` rather than pretending the pictures changed.
+fn set_grade(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let ids = listed_ids(args, &["clip_ids", "clipIds", "clip_id", "clipId"])?;
+    let look = match text_arg(args, &["look"]) {
+        Some(text) => Some(retime::look_name(&text).ok_or_else(|| {
+            format!("No look called {text}. list_looks has the built-in ones, and a .cube file's path works too.")
+        })?),
+        None => None,
+    };
+    let intensity = number(args, &["look_intensity", "lookIntensity"]).map(|v| v.clamp(0.0, 1.0));
+    let exposure = number(args, &["exposure"]).map(|v| v.clamp(-2.0, 2.0));
+    let contrast = number(args, &["contrast"]).map(|v| v.clamp(-50.0, 50.0));
+    let saturation = number(args, &["saturation"]).map(|v| v.clamp(-100.0, 100.0));
+    let temperature = number(args, &["temperature"]).map(|v| v.clamp(-50.0, 50.0));
+    let tint = number(args, &["tint"]).map(|v| v.clamp(-50.0, 50.0));
+    let shadows_level = number(args, &["shadows_level"]).map(|v| v.clamp(-100.0, 100.0));
+    let midtones_level = number(args, &["midtones_level"]).map(|v| v.clamp(-100.0, 100.0));
+    let highlights_level = number(args, &["highlights_level"]).map(|v| v.clamp(-100.0, 100.0));
+    let enabled = flag(args, &["enabled"]);
+    if look.is_none()
+        && intensity.is_none()
+        && exposure.is_none()
+        && contrast.is_none()
+        && saturation.is_none()
+        && temperature.is_none()
+        && tint.is_none()
+        && shadows_level.is_none()
+        && midtones_level.is_none()
+        && highlights_level.is_none()
+        && enabled.is_none()
+    {
+        return Err(
+            "Nothing to change: give clip_ids and at least one of look, look_intensity, exposure, contrast, saturation, temperature, tint or a level."
+                .to_owned(),
+        );
+    }
+    for id in &ids {
+        let clip = session
+            .project
+            .clip(*id)
+            .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+        let name = clip_name(&session.project, clip);
+        match clip.kind {
+            ClipKind::Audio => return Err(format!("{name} is sound; it has no color.")),
+            ClipKind::Text => {
+                return Err(format!(
+                    "{name} is a title: its color, outline and shadow are set with set_title_style."
+                ));
+            }
+            ClipKind::Solid => {
+                return Err(format!(
+                    "{name} is a solid: its color is set with set_solid_color."
+                ));
+            }
+            ClipKind::Video | ClipKind::Image => {}
+        }
+    }
+    let rows = change(session, |project| {
+        for id in &ids {
+            let Some(clip) = project.clip_mut(*id) else {
+                continue;
+            };
+            let mut grade = clip.grade.clone().unwrap_or_else(no_grade);
+            if let Some(look) = &look {
+                grade.look = if look.is_empty() { None } else { Some(look.clone()) };
+            }
+            if let Some(value) = intensity {
+                grade.look_intensity = value;
+            }
+            if let Some(value) = exposure {
+                grade.exposure = value;
+            }
+            if let Some(value) = contrast {
+                grade.contrast = value;
+            }
+            if let Some(value) = saturation {
+                grade.saturation = value;
+            }
+            if let Some(value) = temperature {
+                grade.temperature = value;
+            }
+            if let Some(value) = tint {
+                grade.tint = value;
+            }
+            if let Some(value) = shadows_level {
+                grade.shadows_level = value;
+            }
+            if let Some(value) = midtones_level {
+                grade.midtones_level = value;
+            }
+            if let Some(value) = highlights_level {
+                grade.highlights_level = value;
+            }
+            if let Some(enabled) = enabled {
+                grade.off = !enabled;
+            }
+            // A look's strength means nothing without a look.
+            if grade.look.is_none() {
+                grade.look_intensity = 1.0;
+            }
+            clip.grade = if grade.is_neutral() { None } else { Some(grade) };
+        }
+        clip_rows(project, ids.clone())
+    })?;
+    Ok(CallToolResult::json(&json!({
+        "clips": rows,
+        "baked": false,
+        "note": "The grade is stored on the clip; this build's exporter does not bake it into the file yet.",
+    })))
+}
+
+/// `set_title_style`: a title's words, font, size, colour, position, outline and shadow
+/// (`MCPTools.swift:1381`).
+fn set_title_style(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    if clip.kind != ClipKind::Text {
+        return Err(format!(
+            "{} isn't a title; add one with add_title.",
+            clip_name(&session.project, &clip)
+        ));
+    }
+    let font = text_arg(args, &["font"]).map(|font| {
+        let font = font.trim().to_owned();
+        if font.eq_ignore_ascii_case("system") || font.eq_ignore_ascii_case("default") {
+            String::new()
+        } else {
+            font
+        }
+    });
+    let colour = match text_arg(args, &["color", "colour"]) {
+        Some(text) => Some(
+            colour_of(&text).ok_or_else(|| format!("color is a hex colour like #FFFFFF, not {text}."))?,
+        ),
+        None => None,
+    };
+    let words = text_arg(args, &["text"]);
+    let size = number(args, &["size"]).map(|value| value.clamp(12.0, 600.0));
+    let bold = flag(args, &["bold"]);
+    let x = number(args, &["x"]).map(|value| value.clamp(0.0, 1.0));
+    let y = number(args, &["y"]).map(|value| value.clamp(0.0, 1.0));
+    let outline_on = flag(args, &["outline"]);
+    let outline_colour = match text_arg(args, &["outline_color", "outlineColour"]) {
+        Some(text) => Some(colour_of(&text).ok_or_else(|| {
+            format!("outline_color is a hex colour like #000000, not {text}.")
+        })?),
+        None => None,
+    };
+    let outline_width = number(args, &["outline_width"]).map(|value| value.clamp(1.0, 40.0));
+    let shadow_on = flag(args, &["shadow"]);
+    let shadow_colour = match text_arg(args, &["shadow_color", "shadowColour"]) {
+        Some(text) => Some(colour_of(&text).ok_or_else(|| {
+            format!("shadow_color is a hex colour like #000000, not {text}.")
+        })?),
+        None => None,
+    };
+    let shadow_opacity = number(args, &["shadow_opacity"]).map(|value| value.clamp(0.0, 1.0));
+    let shadow_blur = number(args, &["shadow_blur"]).map(|value| value.clamp(0.0, 60.0));
+    let shadow_distance = number(args, &["shadow_distance"]).map(|value| value.clamp(0.0, 60.0));
+    let outline_set = outline_on.is_some() || outline_colour.is_some() || outline_width.is_some();
+    let shadow_set = shadow_on.is_some()
+        || shadow_colour.is_some()
+        || shadow_opacity.is_some()
+        || shadow_blur.is_some()
+        || shadow_distance.is_some();
+    if font.is_none()
+        && colour.is_none()
+        && words.is_none()
+        && size.is_none()
+        && bold.is_none()
+        && x.is_none()
+        && y.is_none()
+        && !outline_set
+        && !shadow_set
+    {
+        return Err("Give at least one of text, font, size, bold, color, x, y, outline…, shadow….".to_owned());
+    }
+    let rows = change(session, |project| {
+        if let Some(editing) = project.clip_mut(id) {
+            if let Some(words) = &words {
+                editing.text.string = words.clone();
+            }
+            if let Some(font) = &font {
+                editing.text.font_name = font.clone();
+            }
+            if let Some(colour) = colour {
+                editing.text.color = colour;
+            }
+            if let Some(size) = size {
+                editing.text.size = size;
+            }
+            if let Some(bold) = bold {
+                editing.text.bold = bold;
+            }
+            if let Some(x) = x {
+                editing.text.x = x;
+            }
+            if let Some(y) = y {
+                editing.text.y = y;
+            }
+            if outline_set {
+                let mut outline = editing.text.outline.unwrap_or(TextOutline {
+                    on: true,
+                    color: Rgba::BLACK,
+                    width: 6.0,
+                });
+                outline.on = outline_on.unwrap_or(true);
+                if let Some(colour) = outline_colour {
+                    outline.color = colour;
+                }
+                if let Some(width) = outline_width {
+                    outline.width = width;
+                }
+                editing.text.outline = Some(outline);
+            }
+            if shadow_set {
+                let mut shadow = editing.text.shadow.unwrap_or(TextShadow {
+                    on: true,
+                    color: Rgba::BLACK,
+                    opacity: 0.6,
+                    blur: 14.0,
+                    distance: 5.0,
+                });
+                shadow.on = shadow_on.unwrap_or(true);
+                if let Some(colour) = shadow_colour {
+                    shadow.color = colour;
+                }
+                if let Some(opacity) = shadow_opacity {
+                    shadow.opacity = opacity;
+                }
+                if let Some(blur) = shadow_blur {
+                    shadow.blur = blur;
+                }
+                if let Some(distance) = shadow_distance {
+                    shadow.distance = distance;
+                }
+                editing.text.shadow = Some(shadow);
+            }
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sound
+
+/// `set_audio`: a clip's level and fades (`MCPTools.swift:511`), and — because the model keeps
+/// ducking on the track (`Project.swift:29`) — which track this one ducks under and by how much.
+fn set_audio(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    let gain = number(args, &["gain_db", "gainDB", "gain"]);
+    let fade_in = number(args, &["fade_in", "fadeIn"]);
+    let fade_out = number(args, &["fade_out", "fadeOut"]);
+    let duck_under = text_arg(args, &["duck_under", "duckUnder"]);
+    let duck_db = number(args, &["duck_db", "duckDB"]);
+    if gain.is_none() && fade_in.is_none() && fade_out.is_none() && duck_under.is_none() && duck_db.is_none() {
+        return Err("Give gain_db, fade_in, fade_out, duck_under or duck_db.".to_owned());
+    }
+    if let Some(gain) = gain {
+        if !(-60.0..=12.0).contains(&gain) {
+            return Err("gain_db is −60…12.".to_owned());
+        }
+    }
+    if let Some(duck_db) = duck_db {
+        if !(-60.0..=0.0).contains(&duck_db) {
+            return Err("duck_db is −60…0 (how far the track drops under the other).".to_owned());
+        }
+    }
+    // `duck_under` is a track: "A1"… or "none" to stop ducking.
+    let duck_track: Option<Option<Uuid>> = match &duck_under {
+        Some(text) if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("none") => Some(None),
+        Some(text) => {
+            let track = track_by_name(&session.project, text)
+                .ok_or_else(|| format!("There's no {text}."))?;
+            if track == clip.track_id {
+                return Err("A track cannot duck under itself.".to_owned());
+            }
+            Some(Some(track))
+        }
+        None => None,
+    };
+    let rows = change(session, |project| {
+        if let Some(editing) = project.clip_mut(id) {
+            if let Some(gain) = gain {
+                editing.gain_db = gain;
+            }
+            if let Some(fade) = fade_in {
+                editing.fade_in = fade.max(0.0);
+            }
+            if let Some(fade) = fade_out {
+                editing.fade_out = fade.max(0.0);
+            }
+            editing.clamp_fades();
+        }
+        if duck_track.is_some() || duck_db.is_some() {
+            let track_id = project.clip(id).map(|clip| clip.track_id);
+            if let Some(track_id) = track_id {
+                let track = project
+                    .video_tracks
+                    .iter_mut()
+                    .chain(project.audio_tracks.iter_mut())
+                    .find(|track| track.id == track_id);
+                if let Some(track) = track {
+                    if let Some(duck) = duck_track {
+                        track.duck_under = duck;
+                    }
+                    if let Some(duck_db) = duck_db {
+                        track.duck_db = duck_db;
+                    }
+                }
+            }
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+/// `set_transition`: a dissolve, dip or wipe into a clip (`MCPTools.swift:521`). Something has to end
+/// where the clip starts for there to be anything to transition from, and that is what it says when
+/// there is not.
+fn set_transition(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let id = needs_id(args, &["clip_id", "clipId"], "clip_id")?;
+    let clip = session
+        .project
+        .clip(id)
+        .cloned()
+        .ok_or_else(|| format!("No clip with id {id}; list_clips lists them."))?;
+    let kind_text = text_arg(args, &["kind"]).unwrap_or_else(|| "dissolve".to_owned());
+    let kind_text = kind_text.trim().to_owned();
+    if kind_text.eq_ignore_ascii_case("none") {
+        let rows = change(session, |project| {
+            if let Some(editing) = project.clip_mut(id) {
+                editing.transition_in = None;
+            }
+            clip_rows(project, vec![id])
+        })?;
+        return Ok(CallToolResult::json(&json!({ "clips": rows })));
+    }
+    let kind = match kind_text.to_lowercase().as_str() {
+        "dissolve" => TransitionKind::Dissolve,
+        "diptoblack" | "dip_to_black" => TransitionKind::DipToBlack,
+        "wipe" => TransitionKind::Wipe,
+        other => {
+            return Err(format!(
+                "kind is dissolve, dipToBlack, wipe or none, not {other}."
+            ));
+        }
+    };
+    let abuts = session.project.clips.iter().any(|other| {
+        other.track_id == clip.track_id && other.id != id && (other.end() - clip.start).abs() < 1e-3
+    });
+    if !abuts {
+        return Err(
+            "Nothing ends where this clip starts on its track, so there's nothing to transition from."
+                .to_owned(),
+        );
+    }
+    let duration = number(args, &["duration"]).unwrap_or(0.5).max(0.04);
+    let rows = change(session, |project| {
+        if let Some(editing) = project.clip_mut(id) {
+            editing.transition_in = Some(Transition { kind, duration });
+        }
+        clip_rows(project, vec![id])
+    })?;
+    Ok(CallToolResult::json(&json!({ "clips": rows })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markers and the in/out range
+
+/// `set_marker`: a marker made, or one that is already there changed (`MCPTools.swift:1135`).
+fn set_marker(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let tint = match text_arg(args, &["color", "colour"]) {
+        Some(text) => Some(tint_of(&text).ok_or_else(|| {
+            format!("color is white, yellow, green, blue, purple or red, not {text}.")
+        })?),
+        None => None,
+    };
+    let time = number(args, &["time"]).map(|time| session.project.snap_frame(time.max(0.0)));
+    let name = text_arg(args, &["name"]);
+    match text_arg(args, &["marker_id", "markerId"]) {
+        Some(text) => {
+            let id = Uuid::parse(text.trim())
+                .ok_or_else(|| format!("{text} isn't a marker id; list_markers lists them."))?;
+            if !session.project.marker_list().iter().any(|marker| marker.id == id) {
+                return Err(format!("No marker {text}; list_markers lists them."));
+            }
+            let row = change(session, |project| {
+                if let Some(markers) = project.markers.as_mut() {
+                    if let Some(marker) = markers.iter_mut().find(|marker| marker.id == id) {
+                        if let Some(time) = time {
+                            marker.time = time;
+                        }
+                        if let Some(name) = &name {
+                            marker.name = name.clone();
+                        }
+                        if let Some(tint) = tint {
+                            marker.tint = tint;
+                        }
+                    }
+                }
+                project
+                    .marker_list()
+                    .iter()
+                    .find(|marker| marker.id == id)
+                    .map(|marker| marker_json(marker))
+                    .unwrap_or(Value::Null)
+            })?;
+            Ok(CallToolResult::json(&row))
+        }
+        None => {
+            let Some(time) = time else {
+                return Err("time is needed for a new marker.".to_owned());
+            };
+            let existing = session.project.markers.as_ref().map(Vec::len).unwrap_or(0);
+            let name = name.unwrap_or_else(|| format!("Marker {}", existing + 1));
+            let tint = tint.unwrap_or(MarkerTint::Yellow);
+            let row = change(session, |project| {
+                let marker = Marker {
+                    id: Uuid::new(),
+                    time,
+                    name: name.clone(),
+                    tint,
+                };
+                project
+                    .markers
+                    .get_or_insert_with(Vec::new)
+                    .push(marker.clone());
+                marker_json(&marker)
+            })?;
+            Ok(CallToolResult::json(&row))
+        }
+    }
+}
+
+/// `delete_markers`: markers off the ruler, by id or all of them (`MCPTools.swift:1160`).
+fn delete_markers(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let all = flag(args, &["all"]).unwrap_or(false);
+    let mut ids = Vec::new();
+    for text in list_arg(args, &["marker_ids", "markerIds", "marker_id", "markerId"]) {
+        ids.push(
+            Uuid::parse(text.trim())
+                .ok_or_else(|| format!("{text} isn't a marker id; list_markers lists them."))?,
+        );
+    }
+    if all {
+        ids = session
+            .project
+            .marker_list()
+            .iter()
+            .map(|marker| marker.id)
+            .collect();
+    } else if ids.is_empty() {
+        return Err("Give marker_ids, or all: true.".to_owned());
+    }
+    let left = change(session, |project| {
+        if let Some(markers) = project.markers.as_mut() {
+            markers.retain(|marker| !ids.contains(&marker.id));
+        }
+        if project
+            .markers
+            .as_ref()
+            .is_some_and(|markers| markers.is_empty())
+        {
+            project.markers = None;
+        }
+        project.marker_list().len()
+    })?;
+    Ok(CallToolResult::text(format!(
+        "{left} marker{} left.",
+        if left == 1 { "" } else { "s" }
+    )))
+}
+
+/// `set_in_out`: the range an export writes (`MCPTools.swift:1170`).
+fn set_in_out(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    if flag(args, &["clear"]).unwrap_or(false) {
+        change(session, |project| {
+            project.in_point = None;
+            project.out_point = None;
+        })?;
+        return Ok(CallToolResult::json(&json!({ "in": null, "out": null })));
+    }
+    let start = number(args, &["in", "start"]).map(|time| session.project.snap_frame(time.max(0.0)));
+    let end = number(args, &["out", "end"]).map(|time| session.project.snap_frame(time.max(0.0)));
+    if start.is_none() && end.is_none() {
+        return Err("Give in and/or out, or clear: true.".to_owned());
+    }
+    if let (Some(start), Some(end)) = (start, end) {
+        if end <= start {
+            return Err("out has to be after in.".to_owned());
+        }
+    }
+    let points = change(session, |project| {
+        if let Some(start) = start {
+            project.in_point = Some(start);
+            if project.out_point.is_some_and(|out| out <= start) {
+                project.out_point = None;
+            }
+        }
+        if let Some(end) = end {
+            project.out_point = Some(end);
+            if project.in_point.is_some_and(|inside| inside >= end) {
+                project.in_point = None;
+            }
+        }
+        (project.in_point, project.out_point)
+    })?;
+    Ok(CallToolResult::json(&json!({
+        "in": points.0.map(round3),
+        "out": points.1.map(round3),
+    })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The file, the history, and the playhead
+
+/// `save_project`: the project written to its file now (`MCPTools.swift:611`). Every change already
+/// saves itself, so this is for an agent that wants to be sure — and for saying so when the session
+/// was started without a file, where saving is the person's job.
+fn save_project(session: &mut EditorSession) -> Result<CallToolResult, String> {
+    if session.path.is_none() {
+        return Err(
+            "This project has never been saved; start the server with a .room file to save it."
+                .to_owned(),
+        );
+    }
+    session.save()?;
+    let path = session
+        .path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    Ok(CallToolResult::text(format!("Saved {path}.")))
+}
+
+/// `history`: undo or redo, as one tool (`MCPTools.swift:579`).
+fn history_tool(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let action = needs_text(args, &["action"], "action")?;
+    match action.trim() {
+        "undo" => history_step(session, false),
+        "redo" => history_step(session, true),
+        other => Err(format!("action is undo or redo, not {other}.")),
+    }
+}
+
+/// `playback`: play, pause or move the playhead (`MCPTools.swift:565`).
+///
+/// There is no viewer in this process, so nothing is drawn: the clock is the state, and the answer is
+/// where it stands. `get_frame` is how an agent sees what a time looks like.
+fn playback(session: &mut EditorSession, args: &Value) -> Result<CallToolResult, String> {
+    let action = needs_text(args, &["action"], "action")?;
+    session.clock.set_fps(session.project.fps);
+    match action.trim() {
+        "play" => session.clock.play(),
+        "pause" => session.clock.pause(),
+        "seek" => {
+            let time = needs_number(args, &["time"], "time")?;
+            session.clock.seek(time.max(0.0));
+        }
+        other => return Err(format!("action is play, pause or seek, not {other}.")),
+    }
+    Ok(CallToolResult::text(format!(
+        "Playhead at {:.3}s, {}.",
+        session.clock.time(),
+        if session.clock.is_playing() {
+            "playing"
+        } else {
+            "paused"
+        }
+    )))
+}
+
+// ---------------------------------------------------------------------------------------------
 // The table
 
 /// Every tool this build lists: the ones it implements, then the §8 tools it has not ported — which
@@ -1968,46 +3719,347 @@ fn implemented_tools() -> Vec<Tool> {
             &[],
             false,
         ),
+        Tool::new(
+            "get_project",
+            "Get project",
+            "The sequence, tracks and every clip, as §8.4's macOS build returns them: the same document project_info answers with.",
+            json!({}),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "list_media",
+            "List media",
+            "The library, item by item: id, name, kind, path, length, size, frame rate, whether it has sound, the folder it came in, and the analysis fields (notes, shows, speech, says) — which are empty here, because this build does not tag or transcribe media.",
+            json!({}),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "list_looks",
+            "List looks",
+            "The built-in colour looks a grade can name.",
+            json!({}),
+            &[],
+            true,
+        ),
+        Tool::new(
+            "get_frame",
+            "Get frame",
+            "A picture of the cut at a time, as PNG: written to a file and returned as an image too. The picture is the frame of the file on screen, so a grade, a transform or a title over it is not in it.",
+            json!({
+                "time": prop_number("When, in seconds (default: the playhead)."),
+                "path": prop_string("Where to write the PNG (default: beside the project)."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "add_title",
+            "Add title",
+            "Adds typed words as a title above the picture. Answers the clip it made.",
+            json!({
+                "text": prop_string("What the title says."),
+                "start": prop_number("Where it starts, in seconds (default 0)."),
+                "duration": prop_number("How long (default 3)."),
+                "track": prop_string("A video track to put it on (default: the first free one above V1)."),
+            }),
+            &["text"],
+            false,
+        ),
+        Tool::new(
+            "add_solid",
+            "Add solid",
+            "A block of colour on a video track, for a background or a fade to colour.",
+            json!({
+                "color": prop_string("Its fill, a hex colour like #000000 (default black)."),
+                "start": prop_number("Where it starts, in seconds (default 0)."),
+                "duration": prop_number("How long (default 3)."),
+                "track": prop_string("A video track (default: the first unlocked one free there)."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "set_solid_color",
+            "Set solid colour",
+            "The fill of a solid clip.",
+            json!({
+                "clip_id": prop_string("A solid clip's id."),
+                "color": prop_string("A hex colour like #FF8800."),
+            }),
+            &["clip_id", "color"],
+            false,
+        ),
+        Tool::new(
+            "set_title_style",
+            "Set title style",
+            "A title's words, font, size, colour, position, outline and shadow.",
+            json!({
+                "clip_id": prop_string("A title clip's id."),
+                "text": prop_string("New words."),
+                "font": prop_string("A font family, or \"system\"."),
+                "size": prop_number("12…600 points on a 1080-tall frame (default 110)."),
+                "bold": prop_boolean("Whether the words are bold."),
+                "color": prop_string("The words' colour, #RRGGBB."),
+                "x": prop_number("Where the words sit across the frame, 0…1."),
+                "y": prop_number("Where the words sit down the frame, 0…1."),
+                "outline": prop_boolean("Outline on or off."),
+                "outline_color": prop_string("The outline's colour, #RRGGBB."),
+                "outline_width": prop_number("1…40 (default 6)."),
+                "shadow": prop_boolean("Shadow on or off."),
+                "shadow_color": prop_string("The shadow's colour, #RRGGBB."),
+                "shadow_opacity": prop_number("0…1 (default 0.6)."),
+                "shadow_blur": prop_number("0…60 (default 14)."),
+                "shadow_distance": prop_number("0…60 (default 5)."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "set_speed",
+            "Set speed",
+            "How fast a clip plays, keeping the same part of the file so its length follows; whatever follows on the track slides over to stay butted up.",
+            json!({
+                "clip_id": prop_string("A video or sound clip's id."),
+                "speed": prop_number("0.05…100; 1 is normal."),
+            }),
+            &["clip_id", "speed"],
+            false,
+        ),
+        Tool::new(
+            "set_speed_ramp",
+            "Set speed ramp",
+            "A speed that changes across a clip: slow at the head, ordinary in the middle and fast at the tail, or whatever from/to/around say. remove takes it away again. For one speed throughout, use set_speed.",
+            json!({
+                "clip_id": prop_string("A video or sound clip's id."),
+                "speed": prop_number("The clip's own speed between the ramps, 0.05…100."),
+                "from": prop_number("Where in the file the ramp in ends, in seconds."),
+                "to": prop_number("Where in the file the ramp out starts, in seconds."),
+                "ease": prop_number("How long each ramp takes, in seconds (default 0.4)."),
+                "around": prop_number("The speed outside the ramps, 0.05…100 (default 1)."),
+                "start_speed": prop_number("The speed at the head, if not `around`."),
+                "end_speed": prop_number("The speed at the tail, if not `around`."),
+                "points": prop_string("Four fractions across the clip instead, like [0, 0.25, 0.75, 1]."),
+                "remove": prop_boolean("Take the ramp away."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "duplicate_clip",
+            "Duplicate clip",
+            "A copy of a clip and anything linked to it, laid where asked — right after the original by default. The copy's sound is linked to the copy.",
+            json!({
+                "clip_id": prop_string("The clip to copy."),
+                "start": prop_number("Where the copy starts (default: just after the original)."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "freeze_frame",
+            "Freeze frame",
+            "Cuts at a frame and holds it for a few seconds, moving the rest of the track over to make room. Answers the new clip.",
+            json!({
+                "clip_id": prop_string("A video clip's id."),
+                "at": prop_number("Which frame, in seconds (default: the middle of the clip)."),
+                "seconds": prop_number("How long to hold it (default 2)."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "reverse_clip",
+            "Reverse clip",
+            "Plays a clip and its linked sound backwards; reversing again plays it forwards.",
+            json!({ "clip_id": prop_string("A video or sound clip's id.") }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "detach_audio",
+            "Detach audio",
+            "Gives a video's sound its own clip. Where the picture and sound are already a linked pair, the link is broken so each can move on its own; where there is no sound clip yet, one is made from the file on a free audio track and linked to the picture.",
+            json!({ "clip_id": prop_string("A video clip's id.") }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "set_transform",
+            "Set transform",
+            "Scale and position in the frame, an optional push-in (zoom in, out or in and back), and X/Y moves over the clip. reset puts the picture back to the whole frame.",
+            json!({
+                "clip_id": prop_string("A video, photo or solid clip's id."),
+                "scale": prop_number("0.05…10; 1 fits the frame."),
+                "x": prop_number("Across the frame, −5…5 (a fraction of its width)."),
+                "y": prop_number("Down the frame, −5…5."),
+                "focus_x": prop_number("A point to frame, 0…1 across (sets x for you)."),
+                "focus_y": prop_number("A point to frame, 0…1 down (sets y for you)."),
+                "zoom": prop_choice("A push-in.", &["in", "in_out", "out", "off"]),
+                "zoom_from": prop_number("The scale it starts from (default the whole frame)."),
+                "zoom_seconds": prop_number("How long each half of the move takes."),
+                "zoom_start": prop_number("When the move starts, in seconds into the clip."),
+                "zoom_smooth": prop_boolean("Eased at both ends (default true)."),
+                "x_move": prop_choice("A move across.", &["in", "in_out", "out", "off"]),
+                "x_from": prop_number("Where the move starts, −5…5."),
+                "from_focus_x": prop_number("Or the point it starts framed on, 0…1."),
+                "x_seconds": prop_number("How long the move takes."),
+                "x_start": prop_number("When the move starts, in seconds into the clip."),
+                "x_smooth": prop_boolean("Eased at both ends."),
+                "y_move": prop_choice("A move down the frame.", &["in", "in_out", "out", "off"]),
+                "y_from": prop_number("Where the move starts, −5…5."),
+                "from_focus_y": prop_number("Or the point it starts framed on, 0…1."),
+                "y_seconds": prop_number("How long the move takes."),
+                "y_start": prop_number("When the move starts, in seconds into the clip."),
+                "y_smooth": prop_boolean("Eased at both ends."),
+                "reset": prop_boolean("Back to the whole frame, before anything else here."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "set_grade",
+            "Color",
+            "A look, exposure, contrast, saturation, temperature, tint and the three levels, on one or more picture clips. The grade is stored on the clip; this build's exporter does not bake it into the file yet.",
+            json!({
+                "clip_ids": prop_strings("The clips to grade."),
+                "look": prop_string("\"none\", a look's name from list_looks, or a .cube file's path."),
+                "look_intensity": prop_number("How strong the look is, 0…1."),
+                "exposure": prop_number("−2…2."),
+                "contrast": prop_number("−50…50."),
+                "saturation": prop_number("−100…100."),
+                "temperature": prop_number("−50…50, blue to orange."),
+                "tint": prop_number("−50…50, green to magenta."),
+                "shadows_level": prop_number("−100…100."),
+                "midtones_level": prop_number("−100…100."),
+                "highlights_level": prop_number("−100…100."),
+                "enabled": prop_boolean("false turns the grade off without losing it."),
+            }),
+            &["clip_ids"],
+            false,
+        ),
+        Tool::new(
+            "set_audio",
+            "Set level and fades",
+            "A clip's level and fades, and — for the track it sits on — which track it ducks under and by how much.",
+            json!({
+                "clip_id": prop_string("A clip's id."),
+                "gain_db": prop_number("−60…12."),
+                "fade_in": prop_number("Seconds of fade in."),
+                "fade_out": prop_number("Seconds of fade out."),
+                "duck_under": prop_string("A track to duck under, A1/V1…, or \"none\"."),
+                "duck_db": prop_number("How far it ducks, −60…0 dB (default −12)."),
+            }),
+            &["clip_id"],
+            false,
+        ),
+        Tool::new(
+            "set_transition",
+            "Set transition",
+            "A dissolve, dip to black or wipe into a clip, over the cut that ends where it starts. kind none takes it away.",
+            json!({
+                "clip_id": prop_string("The clip the transition comes into."),
+                "kind": prop_choice("Which one.", &["dissolve", "dipToBlack", "wipe", "none"]),
+                "duration": prop_number("Seconds (default 0.5)."),
+            }),
+            &["clip_id", "kind"],
+            false,
+        ),
+        Tool::new(
+            "set_marker",
+            "Set marker",
+            "A marker made — or one that is already there moved, renamed or recoloured.",
+            json!({
+                "marker_id": prop_string("The marker to change; leave out to make a new one."),
+                "time": prop_number("Where, in seconds (needed for a new one)."),
+                "name": prop_string("What to call it."),
+                "color": prop_choice("Its colour.", &["white", "yellow", "green", "blue", "purple", "red"]),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "delete_markers",
+            "Delete markers",
+            "Markers taken off the ruler, by id or all of them.",
+            json!({
+                "marker_ids": prop_strings("The markers to remove."),
+                "all": prop_boolean("Remove every marker."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "set_in_out",
+            "Set in/out",
+            "The range an export writes: an in point, an out point, both, or none.",
+            json!({
+                "in": prop_number("Start, in seconds."),
+                "out": prop_number("End, in seconds."),
+                "clear": prop_boolean("Forget the range."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "set_sequence",
+            "Set sequence",
+            "The sequence's frame size, frame rate and dynamic range, as §8.4 names the tool. Refused while the sequence is locked.",
+            json!({
+                "width": prop_integer("16…8192. Give it with height."),
+                "height": prop_integer("16…8192."),
+                "fps": prop_number("23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 100, 119.88 or 120."),
+                "hdr": prop_boolean("true: HDR; false: SDR (Rec. 709)."),
+            }),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "save_project",
+            "Save project",
+            "Writes the project to its file now. Every change already saves itself; this says so, and says plainly when the session has no file to write.",
+            json!({}),
+            &[],
+            false,
+        ),
+        Tool::new(
+            "history",
+            "Undo or redo",
+            "Undo and redo as one tool, for clients that follow §8.4.",
+            json!({ "action": prop_choice("Which way.", &["undo", "redo"]) }),
+            &["action"],
+            false,
+        ),
+        Tool::new(
+            "playback",
+            "Playback",
+            "Play, pause or move the playhead. There is no viewer in this process: the clock is the state, and get_frame is how to see a time.",
+            json!({
+                "action": prop_choice("What to do.", &["play", "pause", "seek"]),
+                "time": prop_number("Where to seek, in seconds."),
+            }),
+            &["action"],
+            false,
+        ),
     ]
 }
 
 /// The §8 tools this build has not ported: name, title, the first sentence of the macOS
 /// description, and whether the macOS one only reads.
-const UNPORTED: [(&str, &str, &str, bool); 34] = [
-    ("get_project", "Get project", "The sequence, tracks and every clip, as the macOS build returns them.", true),
-    ("list_media", "List media", "The library with the notes and speech analysis the macOS app adds.", true),
+///
+/// Nine are left of the forty-four, and all nine need something outside the project: speech
+/// recognition, a model that looks at pictures, the network, or the app's own window.
+const UNPORTED: [(&str, &str, &str, bool); 9] = [
     ("analyze_media", "Analyze media", "Best moments of a shot, or the beats of a song.", true),
     ("get_transcript", "Get transcript", "What is said in a clip, heard on the machine.", true),
     ("look_at_media", "Look at media", "Frames from across a clip, as a contact sheet.", true),
-    ("get_frame", "Get frame", "A picture of the cut at a time.", true),
-    ("list_looks", "List looks", "The built-in colour looks.", true),
     ("search_media", "Search media", "Finds shots by what they show or what is said.", true),
     ("download_media", "Download media", "Downloads one music file from a link.", false),
     ("note_media", "Note what's in media", "Saves what an agent saw in a clip.", false),
-    ("add_title", "Add title", "Adds a typed title.", false),
-    ("set_speed", "Set speed", "Speeds a clip up or slows it down.", false),
-    ("set_speed_ramp", "Set speed ramp", "A speed ramp inside a clip.", false),
     ("set_captions", "Set captions", "Captions from what is said.", false),
-    ("duplicate_clip", "Duplicate clip", "A copy of a clip, placed where asked.", false),
-    ("freeze_frame", "Freeze frame", "Holds one frame for a few seconds.", false),
-    ("reverse_clip", "Reverse clip", "Plays a clip backwards.", false),
-    ("detach_audio", "Detach audio", "Gives a video's sound its own clip.", false),
-    ("set_grade", "Color", "The colour wheels, exposure and looks.", false),
-    ("set_audio", "Set level and fades", "A clip's level and fades, as the macOS build sets them.", false),
-    ("set_transition", "Set transition", "A dissolve, dip or wipe into a clip.", false),
     ("set_effects", "Set effects", "Hue and saturation, levels, a mask, a chroma key, voice isolation.", false),
-    ("set_transform", "Set transform", "Scale, position and a moving push-in.", false),
-    ("set_title_style", "Set title style", "A title's font, size, colour, outline and shadow.", false),
-    ("add_solid", "Add solid", "A block of colour on the timeline.", false),
-    ("set_solid_color", "Set solid colour", "The fill of a solid clip.", false),
-    ("set_sequence", "Set sequence", "The frame size, rate and dynamic range, as the macOS build sets them.", false),
-    ("set_marker", "Set marker", "A marker, changed after it was made.", false),
-    ("delete_markers", "Delete markers", "Markers taken off the ruler.", false),
-    ("set_in_out", "Set in/out", "The range an export writes.", false),
-    ("playback", "Playback", "Play, pause or move the playhead.", false),
-    ("history", "Undo or redo", "Undo and redo, as one tool.", false),
     ("auto_edit", "Auto edit", "Builds a whole cut from the library on its own.", false),
-    ("save_project", "Save project", "Saves the project to its file.", false),
 ];
 
 /// The §8 tools this build has not ported. They are listed so an agent that looks for one is told
@@ -2302,12 +4354,12 @@ mod tests {
     #[test]
     fn a_tool_that_is_not_ported_says_so_plainly() {
         let mut session = session_with_a_shot();
-        let result = call(&mut session, "set_grade", &json!({ "clip_ids": [] }));
+        let result = call(&mut session, "set_effects", &json!({ "clip_id": "x" }));
         assert_eq!(result.is_error, Some(true));
         assert!(result.joined_text().contains(NOT_PORTED));
         // Where this build has the same thing under another name, the answer says which.
-        let project = call(&mut session, "get_project", &json!({}));
-        assert!(project.joined_text().contains("project_info"));
+        let look = call(&mut session, "look_at_media", &json!({}));
+        assert!(look.joined_text().contains("get_frame"));
         // And an unknown name is the same refusal, not a panic.
         assert_eq!(call(&mut session, "no_such_tool", &json!({})).is_error, Some(true));
     }
@@ -2320,15 +4372,604 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count, "a tool is listed twice");
-        // The 24 this build implements, and the 34 it does not: the macOS list is 44 tools, ten of
-        // which are implemented here under the same name.
-        assert!(count >= 24 + 34);
+        // The 49 this build implements, and the 9 §8 tools it does not: 58 names in all.
+        assert_eq!(count, 58);
+        assert_eq!(count - UNPORTED.len(), 49);
         assert!(names.contains(&"project_info"));
         assert!(names.contains(&"save_project"));
         for tool in &table {
             assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
             assert!(!tool.description.is_empty(), "{}", tool.name);
         }
+    }
+
+    // ——— The tools added for §8.4, called the way a client calls them ———
+
+    /// One tool call as a client sends it: JSON-RPC through `dispatch`, not the pipe.
+    fn rpc(session: &mut EditorSession, name: &str, arguments: Value) -> Value {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        })
+        .to_string();
+        let reply = crate::mcp::server::dispatch(session, &line).expect("every call is answered");
+        let answer: Value = serde_json::from_str(&reply).expect("the answer is JSON");
+        assert!(answer.get("error").is_none(), "a protocol error: {answer}");
+        answer["result"].clone()
+    }
+
+    /// An answer that worked, read as the JSON document it holds.
+    fn ok_json(session: &mut EditorSession, name: &str, args: Value) -> Value {
+        let text = ok_text(session, name, args);
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name} answered no JSON ({error}): {text}"))
+    }
+
+    /// An answer that worked, as the sentence or document it holds.
+    fn ok_text(session: &mut EditorSession, name: &str, args: Value) -> String {
+        let result = rpc(session, name, args);
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert_ne!(result["isError"], json!(true), "{name} failed: {text}");
+        text.to_owned()
+    }
+
+    /// The sentence a call that could not do the job answers with.
+    fn refusal(session: &mut EditorSession, name: &str, args: Value) -> String {
+        let result = rpc(session, name, args);
+        assert_eq!(result["isError"], json!(true), "{name} was expected to fail: {result}");
+        result["content"][0]["text"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// The id of the picture on V1, and of the sound on A1, in `session_with_a_shot`.
+    fn picture_and_sound(session: &EditorSession) -> (String, String) {
+        let clips = clip_rows(&session.project, session.project.clips.iter().map(|clip| clip.id).collect());
+        let picture = clips
+            .iter()
+            .find(|row| row["track"] == "V1")
+            .expect("a picture on V1");
+        let sound = clips
+            .iter()
+            .find(|row| row["track"] == "A1")
+            .expect("sound on A1");
+        (
+            picture["id"].as_str().unwrap().to_owned(),
+            sound["id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[test]
+    fn get_project_answers_what_project_info_does() {
+        let mut session = session_with_a_shot();
+        let short = ok_json(&mut session, "project_info", json!({}));
+        let named = ok_json(&mut session, "get_project", json!({}));
+        assert_eq!(short["sequence"], named["sequence"]);
+        assert_eq!(short["clips"], named["clips"]);
+        assert_eq!(named["in_out"], json!({ "in": null, "out": null }));
+    }
+
+    #[test]
+    fn list_media_has_the_folder_and_the_empty_analysis_fields() {
+        let mut session = session_with_a_shot();
+        let listed = ok_json(&mut session, "list_media", json!({}));
+        let asset = &listed["assets"][0];
+        assert_eq!(asset["name"], "clip");
+        assert_eq!(asset["folder"], "media");
+        assert_eq!(asset["shows"], json!([]));
+        assert_eq!(asset["notes"], Value::Null);
+        assert_eq!(asset["speech"], Value::Null);
+        assert_eq!(asset["says"], Value::Null);
+    }
+
+    #[test]
+    fn list_looks_names_the_built_in_looks() {
+        let mut session = session_with_a_shot();
+        let looks = ok_json(&mut session, "list_looks", json!({}));
+        let names: Vec<&str> = looks.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(names.len(), 8);
+        assert!(names.contains(&"Mono"));
+        assert!(names.contains(&"Teal and orange"));
+    }
+
+    #[test]
+    fn get_frame_needs_a_picture_and_a_file() {
+        let mut session = EditorSession::open(None).unwrap();
+        assert!(refusal(&mut session, "get_frame", json!({})).contains("empty"));
+        let mut session = session_with_a_shot();
+        // Fixture's file is not on disk, so the frame cannot be decoded — and it says which file.
+        let said = refusal(&mut session, "get_frame", json!({ "time": 1.0 }));
+        assert!(said.contains("isn't where the project says"), "{said}");
+        // Past the end of the cut there is nothing on screen.
+        let said = refusal(&mut session, "get_frame", json!({ "time": 90.0 }));
+        assert!(said.contains("Nothing is on screen"), "{said}");
+    }
+
+    #[test]
+    fn a_title_can_be_added_and_styled() {
+        let mut session = session_with_a_shot();
+        let added = ok_json(&mut session, "add_title", json!({ "text": "Hello", "start": 0.5, "duration": 2.0 }));
+        assert_eq!(added["added"]["track"], "V2");
+        let title = added["added"]["id"].as_str().unwrap().to_owned();
+        let styled = ok_json(
+            &mut session,
+            "set_title_style",
+            json!({
+                "clip_id": title,
+                "size": 200.0,
+                "color": "#FF0000",
+                "bold": false,
+                "outline": true,
+                "outline_width": 10.0,
+                "shadow": true,
+                "shadow_opacity": 0.4,
+            }),
+        );
+        assert_eq!(styled["clips"][0]["kind"], "text");
+        assert_eq!(styled["clips"][0]["text"], "Hello");
+        assert_eq!(styled["clips"][0]["style"]["size"], 200.0);
+        assert_eq!(styled["clips"][0]["style"]["color"], "#FF0000");
+        assert_eq!(styled["clips"][0]["style"]["bold"], false);
+        assert_eq!(styled["clips"][0]["style"]["outline"]["width"], 10.0);
+        assert_eq!(styled["clips"][0]["style"]["shadow"]["opacity"], 0.4);
+        // A title needs words, and only a title takes a style.
+        assert!(refusal(&mut session, "add_title", json!({ "text": "  " })).contains("needs some text"));
+        let (picture, _) = picture_and_sound(&session);
+        assert!(refusal(&mut session, "set_title_style", json!({ "clip_id": picture }))
+            .contains("isn't a title"));
+        assert!(refusal(
+            &mut session,
+            "add_title",
+            json!({ "text": "x", "track": "A1" })
+        )
+        .contains("sound track"));
+    }
+
+    #[test]
+    fn a_solid_is_a_block_of_colour_that_can_be_recoloured() {
+        let mut session = session_with_a_shot();
+        let added = ok_json(&mut session, "add_solid", json!({ "color": "#102030", "start": 5.0, "duration": 1.0 }));
+        assert_eq!(added["clips"][0]["kind"], "solid");
+        assert_eq!(added["clips"][0]["color"], "#102030");
+        assert_eq!(added["clips"][0]["start"], 5.0);
+        let solid = added["clips"][0]["id"].as_str().unwrap().to_owned();
+        let painted = ok_json(&mut session, "set_solid_color", json!({ "clip_id": solid, "color": "#00FF00" }));
+        assert_eq!(painted["clips"][0]["color"], "#00FF00");
+        // A picture is graded, not filled, and the refusal says so.
+        let (picture, _) = picture_and_sound(&session);
+        assert!(refusal(&mut session, "set_solid_color", json!({ "clip_id": picture, "color": "#000000" }))
+            .contains("isn't a solid"));
+        // No colour is a refusal with the shape a colour has.
+        assert!(refusal(&mut session, "set_solid_color", json!({ "clip_id": solid, "color": "green" }))
+            .contains("hex colour"));
+    }
+
+    #[test]
+    fn set_speed_keeps_the_footage_and_slides_the_track() {
+        let mut session = session_with_a_shot();
+        let (picture, sound) = picture_and_sound(&session);
+        // A second shot butted up against the first, to see the track slide.
+        let asset = session.project.assets[0].id.to_string();
+        ok_json(&mut session, "add_clip", json!({ "asset_id": asset, "start": 3.0, "duration": 1.0 }));
+        let faster = ok_json(&mut session, "set_speed", json!({ "clip_id": picture, "speed": 2.0 }));
+        // The picture and the sound it is linked to both retime; three seconds of file play in 1.5.
+        assert_eq!(faster["clips"].as_array().unwrap().len(), 2);
+        for row in faster["clips"].as_array().unwrap() {
+            assert_eq!(row["speed"], 2.0);
+            assert_eq!(row["duration"], 1.5);
+        }
+        // What followed on the track slid over to stay butted up.
+        let clips = ok_json(&mut session, "list_clips", json!({ "track": "V1" }));
+        let starts: Vec<f64> = clips["clips"].as_array().unwrap().iter().map(|row| row["start"].as_f64().unwrap()).collect();
+        assert_eq!(starts, vec![0.0, 1.5]);
+        // The ends of the range are clamped rather than refused.
+        let slow = ok_json(&mut session, "set_speed", json!({ "clip_id": picture, "speed": 0.0 }));
+        assert_eq!(slow["clips"][0]["speed"], 0.05);
+        let quick = ok_json(&mut session, "set_speed", json!({ "clip_id": picture, "speed": 1000.0 }));
+        assert_eq!(quick["clips"][0]["speed"], 100.0);
+        // Only things with a source have a speed.
+        let solid = ok_json(&mut session, "add_solid", json!({ "start": 20.0, "duration": 1.0 }));
+        let solid = solid["clips"][0]["id"].as_str().unwrap().to_owned();
+        assert!(refusal(&mut session, "set_speed", json!({ "clip_id": solid, "speed": 2.0 }))
+            .contains("only video and sound"));
+        // The sound's own id works the same way.
+        assert_eq!(ok_json(&mut session, "set_speed", json!({ "clip_id": sound, "speed": 1.0 }))["clips"][0]["speed"], 1.0);
+    }
+
+    #[test]
+    fn a_speed_ramp_is_four_points_and_two_speeds() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        let ramped = ok_json(
+            &mut session,
+            "set_speed_ramp",
+            json!({ "clip_id": picture, "speed": 1.0, "from": 0.5, "to": 2.5, "around": 0.5 }),
+        );
+        let row = &ramped["clips"][0];
+        assert_eq!(row["ramp"]["start_speed"], 0.5);
+        assert_eq!(row["ramp"]["end_speed"], 0.5);
+        // Half speed at both ends makes the clip longer, with the same footage.
+        assert!(row["duration"].as_f64().unwrap() > 3.0, "{row}");
+        assert_eq!(row["speed"], 1.0);
+        // The four points can be given outright.
+        let points = ok_json(
+            &mut session,
+            "set_speed_ramp",
+            json!({ "clip_id": picture, "speed": 1.0, "points": [0.0, 0.25, 0.75, 1.0], "around": 2.0 }),
+        );
+        assert_eq!(points["clips"][0]["ramp"]["start_speed"], 2.0);
+        assert_eq!(points["clips"][0]["ramp"]["end_speed"], 2.0);
+        // Removing the ramp puts the clip back to one speed.
+        let plain = ok_json(&mut session, "set_speed_ramp", json!({ "clip_id": picture, "remove": true }));
+        assert_eq!(plain["clips"][0]["ramp"], Value::Null);
+        assert_eq!(plain["clips"][0]["duration"], 3.0);
+        // A ramp with nothing to ramp on is refused.
+        let nowhere = refusal(&mut session, "set_speed_ramp", json!({ "clip_id": picture, "speed": 1.0 }));
+        assert!(nowhere.contains("Give from and/or to"), "{nowhere}");
+        let outside = refusal(
+            &mut session,
+            "set_speed_ramp",
+            json!({ "clip_id": picture, "speed": 1.0, "from": 0.0 }),
+        );
+        assert!(outside.contains("outside the clip"), "{outside}");
+    }
+
+    #[test]
+    fn a_duplicate_brings_its_own_link_and_lands_after_the_original() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        let before = ok_json(&mut session, "list_clips", json!({}));
+        let original_link = before["clips"][0]["link_id"].clone();
+        let copy = ok_json(&mut session, "duplicate_clip", json!({ "clip_id": picture }));
+        let rows = copy["clips"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["track"], "V1");
+        assert_eq!(rows[1]["track"], "A1");
+        assert_eq!(rows[0]["start"], 3.0);
+        // The copy's picture and sound are linked to each other, not to the original's.
+        assert_eq!(rows[0]["link_id"], rows[1]["link_id"]);
+        assert_ne!(rows[0]["link_id"], original_link);
+        assert_eq!(ok_json(&mut session, "list_clips", json!({}))["count"], 4);
+        // A place can be asked for.
+        let elsewhere = ok_json(&mut session, "duplicate_clip", json!({ "clip_id": picture, "start": 10.0 }));
+        assert_eq!(elsewhere["clips"][0]["start"], 10.0);
+    }
+
+    #[test]
+    fn a_freeze_frame_is_held_and_the_rest_of_the_track_moves_over() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        let frozen = ok_json(&mut session, "freeze_frame", json!({ "clip_id": picture, "at": 1.0, "seconds": 2.0 }));
+        let row = &frozen["clips"][0];
+        assert_eq!(row["freeze"], true);
+        assert_eq!(row["start"], 1.0);
+        assert_eq!(row["duration"], 2.0);
+        assert_eq!(row["source_start"], 1.0);
+        // The picture after the freeze starts where the freeze ends, without losing a frame.
+        let clips = ok_json(&mut session, "list_clips", json!({ "track": "V1" }));
+        let starts: Vec<f64> = clips["clips"].as_array().unwrap().iter().map(|row| row["start"].as_f64().unwrap()).collect();
+        assert_eq!(starts, vec![0.0, 1.0, 3.0]);
+        // Two seconds of held frame were put into a three-second clip, so the cut is five long.
+        assert_eq!(session.project.duration(), 5.0);
+        // Only a video clip can be frozen.
+        let solid = ok_json(&mut session, "add_solid", json!({ "start": 20.0, "duration": 1.0 }));
+        let solid = solid["clips"][0]["id"].as_str().unwrap().to_owned();
+        assert!(refusal(&mut session, "freeze_frame", json!({ "clip_id": solid }))
+            .contains("made from a video clip"));
+        // And at has to be inside the clip.
+        assert!(refusal(&mut session, "freeze_frame", json!({ "clip_id": picture, "at": 9.0 }))
+            .contains("inside the clip"));
+    }
+
+    #[test]
+    fn reversing_takes_the_source_from_the_other_end() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        // Trimmed first, so the source start has somewhere to move to.
+        ok_json(&mut session, "trim_clip", json!({ "clip_id": picture, "start": 0.5, "end": 2.0 }));
+        let reversed = ok_json(&mut session, "reverse_clip", json!({ "clip_id": picture }));
+        for row in reversed["clips"].as_array().unwrap() {
+            assert_eq!(row["reversed"], true);
+            // 3 s file, playing 0.5…2.0: backwards that is 1.0…2.5.
+            assert_eq!(row["source_start"], 1.0);
+        }
+        // Reversing again plays it forwards.
+        let forwards = ok_json(&mut session, "reverse_clip", json!({ "clip_id": picture }));
+        assert_eq!(forwards["clips"][0]["reversed"], false);
+        assert_eq!(forwards["clips"][0]["source_start"], 0.5);
+    }
+
+    #[test]
+    fn detaching_audio_breaks_the_link_then_makes_the_sound_again() {
+        let mut session = session_with_a_shot();
+        let (picture, sound) = picture_and_sound(&session);
+        // A linked pair: detaching breaks the link, and each clip is free.
+        let apart = ok_json(&mut session, "detach_audio", json!({ "clip_id": picture }));
+        assert_eq!(apart["clips"].as_array().unwrap().len(), 2);
+        for row in apart["clips"].as_array().unwrap() {
+            assert_eq!(row["link_id"], Value::Null);
+        }
+        assert!(apart["note"].as_str().unwrap().contains("link is broken"));
+        // With no sound beside it, detaching makes one from the file, sharing the picture's link.
+        session.project.clips.retain(|clip| clip.id.to_string() != sound);
+        let made = ok_json(&mut session, "detach_audio", json!({ "clip_id": picture }));
+        let rows = made["clips"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let kind = rows[1]["kind"].as_str().unwrap();
+        assert_eq!(kind, "audio");
+        assert_eq!(rows[1]["track"], "A1");
+        assert_eq!(rows[1]["start"], rows[0]["start"]);
+        assert_eq!(rows[1]["source_start"], rows[0]["source_start"]);
+        assert!(rows[0]["link_id"].as_str().is_some(), "the two should be linked");
+        assert_eq!(rows[0]["link_id"], rows[1]["link_id"]);
+        // Sound has nothing to detach.
+        let sound = rows[1]["id"].as_str().unwrap().to_owned();
+        assert!(refusal(&mut session, "detach_audio", json!({ "clip_id": sound }))
+            .contains("is sound already"));
+    }
+
+    #[test]
+    fn a_transform_places_the_picture_and_a_zoom_moves_it() {
+        let mut session = session_with_a_shot();
+        let (picture, sound) = picture_and_sound(&session);
+        let placed = ok_json(&mut session, "set_transform", json!({ "clip_id": picture, "scale": 2.0, "x": 0.2, "y": -0.1 }));
+        let transform = &placed["clips"][0]["transform"];
+        assert_eq!(transform["scale"], 2.0);
+        assert_eq!(transform["x"], 0.2);
+        assert_eq!(transform["y"], -0.1);
+        let zoomed = ok_json(&mut session, "set_transform", json!({ "clip_id": picture, "zoom": "in" }));
+        assert_eq!(zoomed["clips"][0]["transform"]["zoom"]["mode"], "in");
+        assert_eq!(zoomed["clips"][0]["transform"]["zoom"]["p1"], 0.0);
+        assert_eq!(zoomed["clips"][0]["transform"]["scale"], 2.0);
+        let moved = ok_json(&mut session, "set_transform", json!({ "clip_id": picture, "x_move": "out", "x_from": 0.3 }));
+        assert_eq!(moved["clips"][0]["transform"]["x_move"]["mode"], "out");
+        assert_eq!(moved["clips"][0]["transform"]["x_move"]["from"], 0.3);
+        // reset puts the whole frame back.
+        let reset = ok_json(&mut session, "set_transform", json!({ "clip_id": picture, "reset": true }));
+        assert_eq!(reset["clips"][0]["transform"], Value::Null);
+        // Sound has no picture to move, and a zoom is one of four things.
+        assert!(refusal(&mut session, "set_transform", json!({ "clip_id": sound }))
+            .contains("no picture to move"));
+        assert!(refusal(&mut session, "set_transform", json!({ "clip_id": picture, "zoom": "around" }))
+            .contains("zoom is in"));
+    }
+
+    #[test]
+    fn a_grade_stores_a_look_and_its_adjustments() {
+        let mut session = session_with_a_shot();
+        let (picture, sound) = picture_and_sound(&session);
+        let graded = ok_json(
+            &mut session,
+            "set_grade",
+            json!({ "clip_ids": [picture], "look": "Mono", "exposure": 0.5, "contrast": 10.0 }),
+        );
+        let grade = &graded["clips"][0]["grade"];
+        assert_eq!(grade["look"], "Mono");
+        assert_eq!(grade["exposure"], 0.5);
+        assert_eq!(grade["contrast"], 10.0);
+        assert_eq!(grade["enabled"], true);
+        assert_eq!(graded["baked"], false);
+        // The look can be taken away and the adjustments kept.
+        let plain = ok_json(&mut session, "set_grade", json!({ "clip_ids": [picture], "look": "none" }));
+        assert_eq!(plain["clips"][0]["grade"]["look"], Value::Null);
+        assert_eq!(plain["clips"][0]["grade"]["exposure"], 0.5);
+        // A look that is not one of them is refused by name.
+        assert!(refusal(&mut session, "set_grade", json!({ "clip_ids": [picture], "look": "Sunset" }))
+            .contains("No look called Sunset"));
+        // Sound has no colour, and a grade needs something to change.
+        assert!(refusal(&mut session, "set_grade", json!({ "clip_ids": [sound], "exposure": 1.0 }))
+            .contains("has no color"));
+        assert!(refusal(&mut session, "set_grade", json!({ "clip_ids": [picture] }))
+            .contains("Nothing to change"));
+    }
+
+    #[test]
+    fn set_audio_sets_level_fades_and_ducking() {
+        let mut session = session_with_a_shot();
+        let (_, sound) = picture_and_sound(&session);
+        let set = ok_json(
+            &mut session,
+            "set_audio",
+            json!({ "clip_id": sound, "gain_db": -6.0, "fade_in": 0.25, "fade_out": 0.5 }),
+        );
+        assert_eq!(set["clips"][0]["gain_db"], -6.0);
+        assert_eq!(set["clips"][0]["fade_in"], 0.25);
+        assert_eq!(set["clips"][0]["fade_out"], 0.5);
+        // Ducking is kept on the track the clip sits on.
+        let ducked = ok_json(&mut session, "set_audio", json!({ "clip_id": sound, "duck_under": "A2", "duck_db": -9.0 }));
+        assert_eq!(ducked["clips"][0]["duck_under"], "A2");
+        assert_eq!(ducked["clips"][0]["duck_db"], -9.0);
+        let cleared = ok_json(&mut session, "set_audio", json!({ "clip_id": sound, "duck_under": "none" }));
+        assert_eq!(cleared["clips"][0]["duck_under"], Value::Null);
+        // Out of range is refused, not clamped.
+        assert!(refusal(&mut session, "set_audio", json!({ "clip_id": sound, "gain_db": 40.0 }))
+            .contains("−60…12"));
+        assert!(refusal(&mut session, "set_audio", json!({ "clip_id": sound, "duck_under": "A1" }))
+            .contains("duck under itself"));
+        assert!(refusal(&mut session, "set_audio", json!({ "clip_id": sound })).contains("Give gain_db"));
+    }
+
+    #[test]
+    fn a_transition_goes_on_the_cut_it_follows() {
+        let mut session = session_with_a_shot();
+        let (_, _) = picture_and_sound(&session);
+        let asset = session.project.assets[0].id.to_string();
+        let second = ok_json(&mut session, "add_clip", json!({ "asset_id": asset, "start": 3.0, "duration": 1.0 }));
+        let second = second["added"][0]["id"].as_str().unwrap().to_owned();
+        let set = ok_json(
+            &mut session,
+            "set_transition",
+            json!({ "clip_id": second, "kind": "dipToBlack", "duration": 0.75 }),
+        );
+        assert_eq!(set["clips"][0]["transition"]["kind"], "Dip to Black");
+        assert_eq!(set["clips"][0]["transition"]["duration"], 0.75);
+        let swept = ok_json(&mut session, "set_transition", json!({ "clip_id": second, "kind": "wipe" }));
+        assert_eq!(swept["clips"][0]["transition"]["kind"], "Wipe");
+        // A duration shorter than a frame is raised to one.
+        assert_eq!(swept["clips"][0]["transition"]["duration"], 0.5);
+        let gone = ok_json(&mut session, "set_transition", json!({ "clip_id": second, "kind": "none" }));
+        assert_eq!(gone["clips"][0]["transition"], Value::Null);
+        // The first clip on the track has nothing to come from.
+        let (picture, _) = picture_and_sound(&session);
+        assert!(refusal(&mut session, "set_transition", json!({ "clip_id": picture, "kind": "dissolve" }))
+            .contains("nothing to transition from"));
+        assert!(refusal(&mut session, "set_transition", json!({ "clip_id": second, "kind": "swipe" }))
+            .contains("kind is dissolve"));
+    }
+
+    #[test]
+    fn markers_can_be_made_changed_and_taken_off() {
+        let mut session = session_with_a_shot();
+        let added = ok_json(&mut session, "set_marker", json!({ "time": 1.0, "name": "intro", "color": "green" }));
+        let id = added["id"].as_str().unwrap().to_owned();
+        assert_eq!(added["name"], "intro");
+        assert_eq!(added["color"], "green");
+        // The same tool moves and renames it.
+        let moved = ok_json(&mut session, "set_marker", json!({ "marker_id": id, "time": 2.5, "name": "verse" }));
+        assert_eq!(moved["time"], 2.5);
+        assert_eq!(moved["name"], "verse");
+        assert_eq!(moved["color"], "green");
+        // A second one, then one goes by id.
+        ok_json(&mut session, "set_marker", json!({ "time": 3.0 }));
+        let left = ok_text(&mut session, "delete_markers", json!({ "marker_ids": [id] }));
+        assert!(left.contains("1 marker left"), "{left}");
+        // And all of them, or a complaint about being told nothing.
+        assert!(ok_text(&mut session, "delete_markers", json!({ "all": true })).contains("0 markers left"));
+        assert!(refusal(&mut session, "delete_markers", json!({})).contains("marker_ids"));
+        assert!(refusal(&mut session, "set_marker", json!({})).contains("time is needed"));
+        assert!(refusal(&mut session, "set_marker", json!({ "time": 1.0, "color": "puce" })).contains("white"));
+    }
+
+    #[test]
+    fn set_in_out_keeps_the_range_in_order() {
+        let mut session = session_with_a_shot();
+        let both = ok_json(&mut session, "set_in_out", json!({ "in": 0.5, "out": 2.0 }));
+        assert_eq!(both["in"], 0.5);
+        assert_eq!(both["out"], 2.0);
+        // Moving the in point past the out point drops the out point rather than looping.
+        let after = ok_json(&mut session, "set_in_out", json!({ "in": 2.5 }));
+        assert_eq!(after["in"], 2.5);
+        assert_eq!(after["out"], Value::Null);
+        // An export of the range now writes the range.
+        let cleared = ok_json(&mut session, "set_in_out", json!({ "clear": true }));
+        assert_eq!(cleared["in"], Value::Null);
+        assert!(refusal(&mut session, "set_in_out", json!({})).contains("clear: true"));
+        assert!(refusal(&mut session, "set_in_out", json!({ "in": 2.0, "out": 1.0 }))
+            .contains("after in"));
+    }
+
+    #[test]
+    fn set_sequence_is_the_same_change_under_its_own_name() {
+        let mut session = session_with_a_shot();
+        let set = ok_json(&mut session, "set_sequence", json!({ "width": 1080, "height": 1920, "fps": 60.0, "hdr": true }));
+        assert_eq!(set["width"], 1080);
+        assert_eq!(set["height"], 1920);
+        assert_eq!(set["fps"], 60.0);
+        assert_eq!(set["hdr"], true);
+        // Locked means locked, whatever the tool is called.
+        session.project.settings_locked = true;
+        assert!(refusal(&mut session, "set_sequence", json!({ "fps": 30.0 })).contains("locked"));
+    }
+
+    #[test]
+    fn save_project_writes_the_file_or_says_there_is_none() {
+        let mut fresh = EditorSession::open(None).unwrap();
+        assert!(refusal(&mut fresh, "save_project", json!({})).contains("never been saved"));
+        // With a file, it writes it and says where.
+        let folder = std::env::temp_dir().join(format!("editroom-save-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("saved.room");
+        let document = crate::model::SavedDocument::new(Project::default());
+        std::fs::write(&path, document.to_json().unwrap()).unwrap();
+        let mut session = EditorSession::open(Some(path.clone())).unwrap();
+        let said = ok_text(&mut session, "save_project", json!({}));
+        assert!(said.starts_with("Saved "), "{said}");
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn history_undoes_and_redoes_as_one_tool() {
+        let mut session = session_with_a_shot();
+        let (picture, _) = picture_and_sound(&session);
+        ok_text(&mut session, "delete_clips", json!({ "clip_ids": [picture] }));
+        assert_eq!(session.project.clips.len(), 0);
+        assert!(ok_text(&mut session, "history", json!({ "action": "undo" })).contains("2 clips"));
+        assert_eq!(session.project.clips.len(), 2);
+        assert!(ok_text(&mut session, "history", json!({ "action": "redo" })).contains("0 clips"));
+        assert!(refusal(&mut session, "history", json!({ "action": "rewind" })).contains("undo or redo"));
+        assert!(refusal(&mut session, "history", json!({})).contains("action is needed"));
+    }
+
+    #[test]
+    fn playback_moves_the_playhead_without_a_window() {
+        let mut session = session_with_a_shot();
+        assert!(ok_text(&mut session, "playback", json!({ "action": "seek", "time": 1.5 }))
+            .contains("Playhead at 1.500s, paused"));
+        assert_eq!(ok_json(&mut session, "project_info", json!({}))["playhead"], 1.5);
+        assert!(ok_text(&mut session, "playback", json!({ "action": "play" })).contains("playing"));
+        assert!(ok_text(&mut session, "playback", json!({ "action": "pause" })).contains("paused"));
+        // A seek is on the frame grid, as the timeline's is.
+        ok_text(&mut session, "playback", json!({ "action": "seek", "time": 1.001 }));
+        assert_eq!(session.clock.time(), 1.0);
+        assert!(refusal(&mut session, "playback", json!({ "action": "rewind" })).contains("play, pause or seek"));
+    }
+
+    /// ffmpeg and ffprobe, for the one test that needs a real file to decode.
+    fn have_ffmpeg() -> bool {
+        ["ffmpeg", "ffprobe"].iter().all(|tool| {
+            std::process::Command::new(tool)
+                .arg("-version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn get_frame_writes_a_png_of_the_picture_on_screen() {
+        if !have_ffmpeg() {
+            eprintln!("get_frame: no ffmpeg here, so no frame to decode");
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("editroom-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let shot = folder.join("shot.mp4");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x90:d=1:r=10",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(&shot)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(made.success(), "ffmpeg did not write the shot");
+        let mut session = EditorSession::open(None).unwrap();
+        let imported = ok_json(&mut session, "import_media", json!({ "paths": [shot.to_string_lossy()] }));
+        let asset = imported["imported"][0]["id"].as_str().unwrap().to_owned();
+        ok_json(&mut session, "add_clip", json!({ "asset_id": asset, "start": 0.0, "duration": 0.5 }));
+
+        let frame = ok_json(
+            &mut session,
+            "get_frame",
+            json!({ "time": 0.2, "path": folder.join("frame.png").to_string_lossy() }),
+        );
+        assert_eq!(frame["time"], 0.2);
+        assert_eq!(frame["width"], 160);
+        assert_eq!(frame["height"], 90);
+        let png = std::fs::read(frame["file"].as_str().unwrap()).expect("the PNG was written");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // cpui reads it back at the size the answer claims.
+        let bitmap = cpui::Bitmap::from_png(&png).expect("a readable PNG");
+        assert_eq!(bitmap.size(), (160, 90));
+        // The picture is handed back as an image block as well, for a client that shows one.
+        let result = rpc(
+            &mut session,
+            "get_frame",
+            json!({ "time": 0.2, "path": folder.join("frame-2.png").to_string_lossy() }),
+        );
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/png");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

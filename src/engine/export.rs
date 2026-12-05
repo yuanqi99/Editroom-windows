@@ -182,6 +182,9 @@ pub struct Input {
     pub fade_out: f64,
     /// Whether this input contributes a picture.
     pub video: bool,
+    /// The colour grade and levels applied to this picture, if any.
+    pub grade: Option<crate::model::ColorGrade>,
+    pub levels: Option<crate::model::LevelsAdjust>,
 }
 
 /// A ready-to-run export.
@@ -337,6 +340,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
             video: true,
+            grade: clip.grade.clone(),
+            levels: clip.levels,
         });
     }
     for clip in &sounds {
@@ -357,6 +362,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             fade_in: clip.fade_in,
             fade_out: clip.fade_out,
             video: false,
+            grade: None,
+            levels: None,
         });
     }
 
@@ -408,6 +415,12 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
             }
         };
         let mut chain = format!("[{index}:v]{geometry},setsar=1,fps={fps:.6}");
+        // Colour first, on the full-resolution picture, then timing.
+        let colour = crate::engine::grade::full_chain(input.grade.as_ref(), input.levels.as_ref());
+        if !colour.is_empty() {
+            chain.push(',');
+            chain.push_str(&colour);
+        }
         if (input.speed - 1.0).abs() > 1e-6 {
             // Faster means fewer output frames for the same source: divide the timestamps.
             chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
@@ -554,6 +567,8 @@ x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                     fade_in: clip.fade_in,
                     fade_out: clip.fade_out,
                     video: true,
+                    grade: clip.grade.clone(),
+                    levels: clip.levels,
                 });
                 graph.push(format!(
                     "[{input_index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:\

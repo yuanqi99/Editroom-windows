@@ -27,6 +27,7 @@
 #![allow(unused_imports)]
 
 pub mod protocol;
+pub mod retime;
 pub mod server;
 pub mod tools;
 

@@ -9,6 +9,7 @@
 pub mod clock;
 pub mod export;
 pub mod frame;
+pub mod grade;
 pub mod peaks;
 pub mod probe;
 pub mod strip;
