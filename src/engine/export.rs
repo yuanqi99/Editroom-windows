@@ -189,6 +189,10 @@ pub struct Input {
     /// The colour grade and levels applied to this picture, if any.
     pub grade: Option<crate::model::ColorGrade>,
     pub levels: Option<crate::model::LevelsAdjust>,
+    /// The clip's own effects (hue/saturation, mask) and sound effects, already turned into
+    /// filter chains by engine::effects.
+    pub effects: String,
+    pub sound_effects: String,
 }
 
 /// A ready-to-run export.
@@ -360,6 +364,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             video: true,
             grade: clip.grade.clone(),
             levels: clip.levels,
+            effects: crate::engine::effects::video_chain(clip),
+            sound_effects: crate::engine::effects::audio_chain(clip),
         });
     }
     for clip in &sounds {
@@ -383,6 +389,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             video: false,
             grade: None,
             levels: None,
+            effects: String::new(),
+            sound_effects: crate::engine::effects::audio_chain(clip),
         });
     }
 
@@ -440,6 +448,12 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         if !colour.is_empty() {
             chain.push(',');
             chain.push_str(&colour);
+        }
+        // The clip's own effects come after the grade: a mask has to keep its black edges even if
+        // the grade lifts the shadows.
+        if !input.effects.is_empty() {
+            chain.push(',');
+            chain.push_str(&input.effects);
         }
         if (input.speed - 1.0).abs() > 1e-6 {
             // Faster means fewer output frames for the same source: divide the timestamps.
@@ -589,6 +603,8 @@ x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                     video: true,
                     grade: clip.grade.clone(),
                     levels: clip.levels,
+                    effects: crate::engine::effects::video_chain(clip),
+                    sound_effects: crate::engine::effects::audio_chain(clip),
                 });
                 graph.push(format!(
                     "[{input_index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:\
@@ -683,6 +699,11 @@ setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
             continue;
         }
         let tempo = atempo_chain(input.speed);
+        let effect = if input.sound_effects.is_empty() {
+            String::new()
+        } else {
+            format!("{},", input.sound_effects)
+        };
         // tempo drops about 15 ms at its tail each time it is used (SoundTouch's flush), so the
         // chain is padded back to the exact length before it is trimmed.
         let chain = format!(
