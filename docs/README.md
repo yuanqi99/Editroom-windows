@@ -1,0 +1,70 @@
+# Editroom on cpui
+
+Editroom 的 Windows/Rust 复刻。原项目 `../Editroom` 是 macOS 原生 SwiftUI 视频剪辑器（86 个 Swift 文件、41 630 行，AVFoundation + Metal），这里用 [cpui](https://github.com/DEEIX-AI/cpui) 0.1.3（Rust、纯 CPU 渲染的即时模式 UI 框架）把它一比一重建。
+
+目标是**像素级外观一致 + 行为一致**，平台差异处用等价实现替代（AVFoundation → FFmpeg，Apple Speech → whisper.cpp 等）。差异点逐条记录在 `docs/spec-engine.md` §9。
+
+## 现在能跑
+
+```powershell
+$env:CARGO_TARGET_DIR='D:\剪辑软件\_build\target'
+$env:CARGO_NET_OFFLINE='true'   # 依赖已在本地 registry 缓存里
+Set-Location D:\剪辑软件\editroom-cpui
+cargo build
+.\..\_build\target\debug\editroom.exe            # 打开窗口
+.\..\_build\target\debug\editroom.exe --shot D:\剪辑软件\_build\out.png   # 离屏渲染一帧，1480×900 @2×
+```
+
+`--shot` 把界面直接画进内存再交给 ffmpeg 存 PNG，不需要窗口、不需要桌面会话，是**验收外观的主手段**：每次改动后渲染一张，和 `../Editroom/design/redesign-mock.png` 对照。
+
+> 沙箱里 cargo 不能用 schannel 取包（`SEC_E_NO_CREDENTIALS`）。加依赖时用完全权限跑一次 `cargo fetch`，之后离线编译即可。
+
+## 结构
+
+```
+src/
+  main.rs            入口：窗口，或 --shot 离屏渲染
+  app.rs             应用的壳：标题栏 + 三栏 + 时间轴，面板间的尺寸与分隔
+  theme.rs           Editroom 的 4 套调色板（38 个颜色键，逐字照抄 Theme.swift）+ 投影到 cpui Theme
+  shot.rs            Offscreen 渲染 → raw RGBA → ffmpeg → PNG
+  ui/
+    title_bar.rs     顶栏：窗口按钮、项目名与状态、导出进度、Export 胶囊
+    library.rs       Media 面板：标题、Aa/视图切换/导入、搜索框、媒体列表
+    preview.rs       Viewer：画面区 + transport（时间码、播放按钮组、循环、Fit、全屏）
+    inspector.rs     Inspector：片段信息、PLAYBACK、TRANSFORM、COLOR 色轮、TRANSITIONS
+    timeline.rs      时间轴：工具条、标尺、轨道头、轨道行、播放头、滚动条
+    icons.rs         Editroom 自绘线条图标族（从 Theme.swift 的 LineIcon 逐条移植）
+    mod.rs           共享字体与绘制小工具
+docs/
+  spec-ui.md         界面规格（1 984 行：调色板全表、时间轴 69 条常量、每面板逐元素、快捷键、状态机）
+  spec-model.md      数据模型规格（1 245 行：类型清单、.room 文件格式、撤销栈、时间基准、serde 映射）
+  spec-engine.md     引擎规格（807 行：播放/合成/导出/音频/转录/Magic/MCP 44 个工具 + Windows 映射）
+  spec-cpui.md       cpui API 手册（884 个公开函数、212 个类型、297 个图标、限制清单）
+```
+
+## 里程碑
+
+| # | 内容 | 状态 |
+|---|---|---|
+| M0 | 工程骨架、4 套主题 1:1、五区布局、自绘图标族、离屏渲染验收管线 | **完成** |
+| M1 | 每个面板按 spec 精修到设计稿（尺寸/字号/间距/状态），窗口自绘标题栏 + 拖动 + 分栏拖拽 | 进行中 |
+| M2 | 数据模型：Project/Clip/Track/Marker/SpeedRamp/ColorGrade/Captions，`.room` JSON 读写 1:1，撤销栈 | 待开始 |
+| M3 | 媒体引擎：FFmpeg 解码 → 预览帧（`custom_area` + `Frame`）、波形、缩略图条带、播放时钟 | 待开始 |
+| M4 | 编辑操作：选择/拖动/裁剪/分割/波纹删除/复制/冻结帧/倒放/多轨道/吸附 | 待开始 |
+| M5 | 导出：合成滤镜图、编码、响度（−14 LUFS 等）、宽高比 reframe | 待开始 |
+| M6 | 颜色/速度曲线/转场/字幕 | 待开始 |
+| M7 | Magic（AI）与 MCP 服务端 | 待开始 |
+
+## cpui 上踩到的坑（已核实，写进代码注释）
+
+1. **离屏 `Snapshot.pixels` 是 `b | g<<8 | r<<16 | a<<24`**，直接当 RGBA 输出会红蓝互换（`shot.rs`）。
+2. **`Painter::measure` 对短串返回的宽度比实际绘制窄**，胶囊/按钮不要用 `measure + padding` 定宽，按设计稿写死（`title_bar.rs`、`preview.rs`）。
+3. **`Options::decorations(false)` 的窗口在 Windows 上窗口标题只剩首字符**，外部按标题找窗口会失败；用 `EnumWindows` 按 pid 定位。
+4. 实时预览帧不要走 `ui.image`（每次新 `Bitmap` 都整张重采样），走 `custom_area` + `Frame` 位图 + `.revision()`（`docs/spec-cpui.md` §5.3）。
+5. `Style` 没有 `rounded_lg`/`shadow_md`/`bg_muted`，那些在 `Container` 上；`ui.container()` 需要一个 `Style` 参数。
+
+## 验收方式
+
+- 外观：`--shot` 出图，和设计稿逐区对照（像素、间距、字号、颜色）。
+- 行为：`cargo build` 无警告 + 真窗口里逐条走完 spec 里的交互状态机。
+- 数据：拿真实 `.room` 工程读入、改、写回，字节级比对（待 M2）。
