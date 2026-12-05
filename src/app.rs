@@ -18,7 +18,9 @@ use crate::theme::{self, AppTheme, ClipKind, Palette, hairline};
 use crate::ui::inspector::{self, Inspector};
 use crate::ui::library::{self, Library, MediaItem, ThumbLook};
 use crate::ui::preview::{self, Preview};
-use crate::ui::timeline::{self, Clip as TimelineClip, StripCell, Timeline, TrackHeader};
+use crate::ui::timeline::{
+    self, CaptionBlock, Clip as TimelineClip, StripCell, Timeline, TrackHeader,
+};
 use crate::ui::title_bar::{self, TitleBar};
 
 /// `PanelLayout.libraryWidth` (`Model/Workspace.swift`), clamped as `ContentView.swift:34` does.
@@ -75,6 +77,10 @@ pub struct EditroomApp {
     /// The timeline's rows, owned: `ui` fills them, `paint` reads them, because the lane area is
     /// a `custom_area` painted after `ui` has returned and cannot borrow the project.
     timeline_rows: TimelineRows,
+    /// The captions the caption row draws, worked out from the captioned clip's transcript and
+    /// kept until the project asks for different ones. Reading a transcript is a file, so it is
+    /// never done per frame.
+    captions: CaptionCache,
 }
 
 /// One track, owned: what the timeline's header column draws, without borrowing the project.
@@ -218,6 +224,41 @@ impl TimelineRows {
     }
 }
 
+/// One caption block, owned: the words it shows and when each of them is heard.
+///
+/// The row draws these; the app works them out from the transcript beside the captioned clip's
+/// media, because a panel that is handed pictures should not also be handed a transcript.
+struct CaptionRow {
+    start: f32,
+    end: f32,
+    /// The words, one space apart, in the order they are said.
+    text: String,
+    /// Each word's span on the timeline, in seconds, in the same order as `text`'s words.
+    words: Vec<(f32, f32)>,
+}
+
+/// What the caption blocks were worked out from.
+///
+/// Reading a transcript is a file read and grouping it is not free, so the blocks are kept until
+/// the project asks for a different set: the captioned clip moves, is trimmed, is retimed, or
+/// names another file.
+#[derive(Clone, PartialEq)]
+struct CaptionSource {
+    clip: Uuid,
+    start: f64,
+    duration: f64,
+    source_start: f64,
+    speed: f64,
+    path: PathBuf,
+}
+
+/// The caption blocks, and where they came from. See [`CaptionSource`].
+#[derive(Default)]
+struct CaptionCache {
+    source: Option<CaptionSource>,
+    blocks: Vec<CaptionRow>,
+}
+
 impl Default for EditroomApp {
     fn default() -> Self {
         Self::with_sample_project()
@@ -254,6 +295,7 @@ impl EditroomApp {
             frame_revision: 0,
             gesture: crate::ui::hit::Gesture::new(),
             timeline_rows: TimelineRows::default(),
+            captions: CaptionCache::default(),
         }
     }
 
@@ -492,6 +534,97 @@ impl EditroomApp {
 
         self.timeline_rows.tracks = tracks;
         self.timeline_rows.clips = clips;
+        self.fill_captions();
+    }
+
+    /// The captioned clip's source, when the project has one: the first clip that asks to be
+    /// captioned, where it sits on the timeline and in its file, and the file itself.
+    fn caption_source(&self) -> Option<CaptionSource> {
+        let clip = self
+            .project
+            .clips
+            .iter()
+            .find(|clip| clip.captioned == Some(true))?;
+        let asset = clip.asset_id.and_then(|id| self.project.asset(id))?;
+        Some(CaptionSource {
+            clip: clip.id,
+            start: clip.start,
+            duration: clip.duration,
+            source_start: clip.source_start,
+            speed: clip.speed,
+            path: PathBuf::from(asset.url()),
+        })
+    }
+
+    /// Fills the caption blocks, if the project asks for a set that is not already in hand.
+    ///
+    /// The words come from the transcript cached beside the media (`--transcribe` writes it), and
+    /// are grouped the way `engine::captions` groups them for the burn-in. No transcript, or a
+    /// media file that is gone, leaves the row empty rather than wrong.
+    fn fill_captions(&mut self) {
+        let source = self.caption_source();
+        if self.captions.source == source {
+            return;
+        }
+        let blocks = match &source {
+            Some(source) if source.path.exists() => {
+                match crate::engine::transcribe::load_cached(&source.path) {
+                    Some(transcript) => group_captions(
+                        &transcript.words,
+                        source.start,
+                        source.start + source.duration,
+                        source.source_start,
+                        source.speed,
+                    ),
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        self.captions.source = source;
+        self.captions.blocks = blocks;
+    }
+
+    /// The blocks the caption row draws this frame, borrowing the cache.
+    ///
+    /// `None` is a sequence with no caption track, which leaves the row off the timeline
+    /// altogether (`TimelineLayout.captionSpace`). The word under the playhead is the lit one, and
+    /// only when the sequence lights its words at all.
+    fn caption_rows(&self, playhead: f32) -> Option<Vec<CaptionBlock<'_>>> {
+        let track = self.project.captions?;
+        Some(
+            self.captions
+                .blocks
+                .iter()
+                .map(|block| CaptionBlock {
+                    start: block.start,
+                    end: block.end,
+                    text: &block.text,
+                    lit: if track.style.highlight && playhead >= block.start && playhead < block.end {
+                        block
+                            .words
+                            .iter()
+                            .position(|(start, end)| playhead >= *start && playhead < *end)
+                    } else {
+                        None
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    /// The caption look the inspector's CAPTIONS group shows, when the sequence has captions.
+    fn caption_panel(&self) -> Option<inspector::Captions> {
+        let track = self.project.captions?;
+        let style = track.style;
+        Some(inspector::Captions {
+            size: style.size,
+            y: style.y,
+            highlight: style.highlight,
+            text: canvas_colour(style.text_color),
+            highlight_colour: canvas_colour(style.highlight_color),
+            outline: style.outline,
+        })
     }
 }
 
@@ -521,6 +654,8 @@ impl App for EditroomApp {
             };
             let peaks =
                 |clip: &TimelineClip<'_>, buckets: usize| rows.peaks(clip, buckets);
+            // The caption row's blocks, with the word under the playhead lit.
+            let caption_blocks = self.caption_rows(self.clock.time() as f32);
             let timeline = Timeline {
                 palette: self.palette(),
                 tracks: &headers,
@@ -533,6 +668,7 @@ impl App for EditroomApp {
                 tool_cut: self.tool_cut,
                 strip: Some(&strip),
                 peaks: Some(&peaks),
+                caption_blocks: caption_blocks.as_deref(),
             };
             timeline::paint_lanes(frame, rect, &timeline);
         }
@@ -692,6 +828,7 @@ impl App for EditroomApp {
                             scale: transform.map(|t| t.scale as f32).unwrap_or(1.0),
                             offset_x: transform.map(|t| (t.x * 1920.0).round() as i32).unwrap_or(0),
                             offset_y: transform.map(|t| (t.y * 1080.0).round() as i32).unwrap_or(0),
+                            captions: self.caption_panel(),
                         },
                     );
                 }
@@ -709,6 +846,7 @@ impl App for EditroomApp {
                 self.fill_timeline_rows();
                 let headers = self.timeline_rows.headers();
                 let clips = self.timeline_rows.clips();
+                let caption_blocks = self.caption_rows(time as f32);
                 timeline::draw(
                     ui,
                     self.timeline_height_for(window_h),
@@ -726,6 +864,7 @@ impl App for EditroomApp {
                         // the toolbar, the ruler and the headers draw no pictures.
                         strip: None,
                         peaks: None,
+                        caption_blocks: caption_blocks.as_deref(),
                     },
                 );
             }
@@ -942,6 +1081,195 @@ impl EditroomApp {
 /// Kept for the settings window and the tests: the palette a theme paints with.
 pub fn palette_for(theme: AppTheme) -> Palette {
     theme.palette(true)
+}
+
+// ——— The caption row's blocks, from a transcript ———
+
+/// `captions::HOLD` (`src/engine/captions.rs:51`): how long a caption stays after its last word.
+const CAPTION_HOLD: f64 = 0.25;
+/// `captions::LEAST` (`src/engine/captions.rs:52`): the shortest a caption is on screen.
+const CAPTION_LEAST: f64 = 0.6;
+
+/// One word, with where it is heard on the timeline (`captions::Placed`).
+#[derive(Debug, Clone)]
+struct Placed {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+/// The caption blocks a transcript makes inside one clip.
+///
+/// This is `engine::captions`' grouping (`captions.rs:185`-`325`) worked out again on this side:
+/// the engine keeps its own version of the rule to itself, and the row needs the words' times as
+/// well as the words, so it can light the one being said. The rules are the same ones the burn-in
+/// follows — the words whose middle is inside the clip, runs of talking broken by a
+/// [`crate::engine::captions::PAUSE`] or a finished sentence, and each run cut into as few even
+/// phrases as keep every one of them within the character and time limits.
+fn group_captions(
+    words: &[crate::engine::transcribe::Word],
+    clip_start: f64,
+    clip_end: f64,
+    source_start: f64,
+    speed: f64,
+) -> Vec<CaptionRow> {
+    if !(clip_end > clip_start) {
+        return Vec::new();
+    }
+    // The part of the file the clip covers, in file seconds.
+    let source_end = source_start + (clip_end - clip_start) * speed;
+    // A time in the file, as a time on the timeline, kept inside the clip.
+    let at = |source: f64| (clip_start + (source - source_start) / speed).clamp(clip_start, clip_end);
+
+    // The words heard in the clip: most of the word has to be inside it.
+    let mut heard: Vec<Placed> = Vec::new();
+    for word in words {
+        if !(word.start.is_finite() && word.end.is_finite()) {
+            continue;
+        }
+        let middle = (word.start + word.end) / 2.0;
+        if middle < source_start || middle >= source_end {
+            continue;
+        }
+        let text = word.text.trim();
+        let start = at(word.start.max(source_start));
+        let end = at(word.end.min(source_end));
+        if text.is_empty() || end <= start {
+            continue;
+        }
+        heard.push(Placed {
+            start,
+            end,
+            text: text.to_owned(),
+        });
+    }
+    heard.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    // Runs of talking: a pause, or a finished sentence, starts a new one.
+    let mut runs: Vec<Vec<Placed>> = Vec::new();
+    for word in heard {
+        let joins = runs
+            .last()
+            .and_then(|run| run.last())
+            .is_some_and(|last| word.start - last.end < crate::engine::captions::PAUSE && !ends_sentence(&last.text));
+        if joins {
+            if let Some(run) = runs.last_mut() {
+                run.push(word);
+            }
+        } else {
+            runs.push(vec![word]);
+        }
+    }
+
+    let groups: Vec<Vec<Placed>> = runs.iter().flat_map(|run| phrases(run)).collect();
+
+    let mut out: Vec<CaptionRow> = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
+        // Held a moment after the last word, never into the next caption or past the clip.
+        let next = groups.get(i + 1).map_or(clip_end, |next| next[0].start);
+        let end = next
+            .min(clip_end)
+            .min((last.end + CAPTION_HOLD).max(first.start + CAPTION_LEAST))
+            .max(last.end);
+        out.push(CaptionRow {
+            start: first.start as f32,
+            end: end as f32,
+            text: group
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            words: group
+                .iter()
+                .map(|word| (word.start as f32, word.end as f32))
+                .collect(),
+        });
+    }
+    out
+}
+
+/// Whether a word finishes a sentence, so the next one starts a fresh caption.
+fn ends_sentence(text: &str) -> bool {
+    text.ends_with('.') || text.ends_with('?') || text.ends_with('!')
+}
+
+/// A run of talking cut into as few even phrases as keep each within the character and time
+/// limits, each cut at the word nearest an even share, a little nearer after a comma.
+fn phrases(run: &[Placed]) -> Vec<Vec<Placed>> {
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return Vec::new();
+    };
+    // Characters up to the end of each word, the way the caption is written.
+    let mut ends: Vec<usize> = Vec::with_capacity(run.len());
+    let mut total = 0;
+    for (i, word) in run.iter().enumerate() {
+        total += word.text.chars().count() + usize::from(i > 0);
+        ends.push(total);
+    }
+    let by_chars =
+        (total as f64 / crate::engine::captions::MAX_CHARS as f64).ceil() as usize;
+    let by_time = (((last.end - first.start) / crate::engine::captions::MAX_SECONDS).ceil().max(1.0))
+        as usize;
+    let n = run.len().min(usize::max(by_chars, by_time).max(1));
+    if n <= 1 {
+        return vec![run.to_vec()];
+    }
+
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut from = 0;
+    for k in 1..n {
+        let target = total as f64 * k as f64 / n as f64;
+        // Cut after word i, leaving a word for each phrase still to come.
+        let Some(upper) = run.len().checked_sub(n - k + 1) else {
+            break;
+        };
+        if from > upper {
+            break;
+        }
+        let mut best: Option<usize> = None;
+        let mut best_score = f64::INFINITY;
+        for i in from..=upper {
+            let mut score = (ends[i] as f64 - target).abs();
+            if run[i].text.ends_with(',') {
+                score -= 6.0;
+            }
+            if score < best_score {
+                best_score = score;
+                best = Some(i);
+            }
+        }
+        let Some(best) = best else { break };
+        cuts.push(best);
+        from = best + 1;
+        if from >= run.len() {
+            break;
+        }
+    }
+
+    let mut out: Vec<Vec<Placed>> = Vec::new();
+    let mut start = 0;
+    cuts.push(run.len() - 1);
+    for cut in cuts {
+        if cut < start {
+            continue;
+        }
+        out.push(run[start..=cut].to_vec());
+        start = cut + 1;
+    }
+    out
+}
+
+/// A project colour as the canvas draws it.
+fn canvas_colour(colour: crate::model::Rgba) -> Color {
+    Color {
+        r: colour.r as f32,
+        g: colour.g as f32,
+        b: colour.b as f32,
+        a: colour.a as f32,
+    }
 }
 
 #[allow(dead_code)]

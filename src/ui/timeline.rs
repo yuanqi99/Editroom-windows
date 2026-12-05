@@ -19,6 +19,9 @@
 //!   └─ scrollbar canvas      SCROLLBAR          (draw_scrollbar)
 //! ```
 //!
+//! Inside the lane area the caption row comes first, when the sequence has captions: the blocks of
+//! [`CaptionBlock`], a `CAPTION_ROW` tall, above the video rows (`TimelineLayout.captionSpace`).
+//!
 //! Everything except the lanes stays a `Painter`: the toolbar, the ruler, the track headers and the
 //! scrollbar draw no pictures. The lanes are where the clips live, and a clip wants its filmstrip
 //! to be the media's own frames — a `Painter` cannot draw a bitmap, so the lanes are an area
@@ -46,6 +49,9 @@ pub const GAP: f32 = 1.0;
 pub const DIVIDER: f32 = 9.0;
 /// The track-header column.
 pub const HEADER_WIDTH: f32 = 176.0;
+/// The caption track's row, above the video tracks (`TimelineLayout.swift:28`). It is only there
+/// when the sequence has captions: `captionSpace` (`:31`) answers `captionRow + gap`, or nothing.
+pub const CAPTION_ROW: f32 = 30.0;
 /// `TimelineViewState.rowHeight`'s default (`Model/EditorModel.swift:18`-`32`), within 30…110.
 pub const ROW_HEIGHT: f32 = 62.0;
 /// The toolbar above the ruler (`TimelinePanel.swift:35`).
@@ -130,6 +136,22 @@ impl<'a> Default for Clip<'a> {
     }
 }
 
+/// One caption on the caption row: the words shown together, and which of them is being said.
+///
+/// The row's own shape, deliberately not the transcribe module's: a caption's words and their
+/// times are the engine's business, and the app flattens them into this before the panel sees
+/// them, so the drawing code knows nothing of transcripts.
+#[derive(Debug, Clone)]
+pub struct CaptionBlock<'a> {
+    /// Where the caption appears and goes, in timeline seconds.
+    pub start: f32,
+    pub end: f32,
+    /// The words it shows, one space apart, in the order they are said.
+    pub text: &'a str,
+    /// Which of `text`'s words the playhead is on, if it is on one: that one draws in the accent.
+    pub lit: Option<usize>,
+}
+
 /// One frame of a clip's strip: `width` × `height` non-premultiplied RGBA pixels, the layout
 /// [`Frame::pixels_scaled`] takes.
 ///
@@ -164,6 +186,10 @@ pub struct Timeline<'a> {
     pub strip: Option<&'a dyn Fn(&Clip<'_>, usize, u32, u32) -> Vec<Option<StripCell>>>,
     /// The clip's loudness: `peaks(clip, buckets)` answers `buckets` values, 0…1, across it.
     pub peaks: Option<&'a dyn Fn(&Clip<'_>, usize) -> Vec<f32>>,
+    /// The caption row: the blocks to draw on it, in timeline seconds. `None` is a sequence with no
+    /// caption track, which is what leaves the row out altogether and gives the tracks their height
+    /// back (`TimelineLayout.captionSpace`, `UI/TimelineLayout.swift:31`).
+    pub caption_blocks: Option<&'a [CaptionBlock<'a>]>,
 }
 
 impl Timeline<'_> {
@@ -213,12 +239,29 @@ impl Timeline<'_> {
             }
             clip.media.hash(&mut hasher);
         }
+        // The caption row: its blocks, and which word each one is lighting. The lit word follows
+        // the playhead, so this is what repaints the lanes when the playhead crosses a word.
+        match self.caption_blocks {
+            None => 0u8.hash(&mut hasher),
+            Some(blocks) => {
+                1u8.hash(&mut hasher);
+                blocks.len().hash(&mut hasher);
+                for block in blocks {
+                    block.start.to_bits().hash(&mut hasher);
+                    block.end.to_bits().hash(&mut hasher);
+                    block.text.hash(&mut hasher);
+                    block.lit.hash(&mut hasher);
+                }
+            }
+        }
         hasher.finish()
     }
 }
 
 /// Where the rows sit (`TimelineLayout.rows`, `UI/TimelineLayout.swift:33`-`54`).
 struct Rows {
+    /// The caption row's top, when the sequence has captions: it comes before everything else.
+    caption: Option<f32>,
     /// The band that adds a video track, above the video rows.
     video_zone: f32,
     /// The band that adds an audio track, below the audio rows.
@@ -230,9 +273,17 @@ struct Rows {
     bottom: f32,
 }
 
-fn rows_for(tracks: &[TrackHeader<'_>], top: f32) -> Rows {
-    let video_zone = top;
-    let mut y = top + ZONE;
+fn rows_for(tracks: &[TrackHeader<'_>], top: f32, captions: bool) -> Rows {
+    let mut y = top;
+    // The caption row, at the very top: `TimelineLayout.init` puts it before the video zone and
+    // takes `captionRow + gap` off everything below it.
+    let caption = captions.then(|| {
+        let at = y;
+        y += CAPTION_ROW + GAP;
+        at
+    });
+    let video_zone = y;
+    y += ZONE;
     let mut rows = Vec::with_capacity(tracks.len());
     // Video tracks stack upwards: the last one in the model is the top row.
     for i in (0..tracks.len()).rev() {
@@ -252,6 +303,7 @@ fn rows_for(tracks: &[TrackHeader<'_>], top: f32) -> Rows {
     }
     let audio_zone = y;
     Rows {
+        caption,
         video_zone,
         audio_zone,
         divider,
@@ -343,8 +395,21 @@ fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let layout = rows_for(t.tracks, 0.0);
+    let layout = rows_for(t.tracks, 0.0, t.caption_blocks.is_some());
     p.rect(Rect::new(0.0, 0.0, w, h), pal.bg_c());
+
+    // The caption row's own header cell, above the track headers (`CaptionHeader`,
+    // `TimelinePanel.swift`, named in `docs/spec-ui.md` §8).
+    if let Some(y) = layout.caption {
+        p.rect(Rect::new(0.0, y, HEADER_WIDTH, CAPTION_ROW), pal.panel_c());
+        p.rect(Rect::new(0.0, y + CAPTION_ROW, HEADER_WIDTH, GAP), hairline(pal, false));
+        p.text(
+            Font::ui(10.5).weight(FontWeight::MEDIUM),
+            (12.0, y + CAPTION_ROW * 0.5 - 7.0),
+            "Captions",
+            pal.text_dim_c(),
+        );
+    }
 
     for &(index, y) in &layout.rows {
         let track = &t.tracks[index];
@@ -403,10 +468,15 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
     let lane_w = (lane_right - lane_x).max(1.0);
     let pps = lane_w / t.seconds_visible.max(0.001);
     let lanes_bottom = rect.bottom();
-    let layout = rows_for(t.tracks, rect.y);
+    let layout = rows_for(t.tracks, rect.y, t.caption_blocks.is_some());
 
     // The background, and the scale column at the right it also fills.
     frame.rect(area, pal.bg_c());
+
+    // The caption row, above every lane: its captions as blocks of their words (`:1462`).
+    if let Some(row_y) = layout.caption {
+        draw_captions(frame, t, row_y, lane_x, lane_right, pps, area);
+    }
 
     // The lanes: one band per track, a slit of background under each. A locked, hidden or muted
     // row sits back towards the background, as it does in the canvas (`:1463`).
@@ -466,6 +536,148 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
     }
 
     draw_scale_bar(frame, pal, lane_right, rect.y, lanes_bottom, &layout);
+}
+
+// ——— The caption row (`TimelineCanvas.swift:1687`) ———
+
+/// The caption row: a band of lane, and one chip per caption across it.
+///
+/// Each chip is its caption's words, and the chip under the playhead is the one being heard: it
+/// sits a shade towards the accent and wears an accent edge, and inside it the word being said is
+/// written in the accent (`drawCaptions`, `:1687`-`1722`).
+fn draw_captions(
+    frame: &mut Frame<'_>,
+    t: &Timeline<'_>,
+    row_y: f32,
+    lane_x: f32,
+    lane_right: f32,
+    pps: f32,
+    area: Rect,
+) {
+    let Some(blocks) = t.caption_blocks else {
+        return;
+    };
+    let pal = t.palette;
+    let lane_w = (lane_right - lane_x).max(1.0);
+
+    // The row's own band, and the slit of background under it, as every track row has.
+    frame.rect(Rect::new(lane_x, row_y, lane_w, CAPTION_ROW), pal.lane_c());
+    frame.rect(Rect::new(lane_x, row_y + CAPTION_ROW, lane_w, GAP), hairline(pal, false));
+
+    if blocks.is_empty() {
+        // Nothing to show: the row says why, as the canvas does (`:1689`-`1695`).
+        let font = Font::ui(11.5);
+        let hint = "No speech heard in the captioned clips";
+        text(
+            frame,
+            font,
+            (lane_x + 12.0, row_y + CAPTION_ROW * 0.5 - 7.0),
+            hint,
+            pal.hint_c(),
+            area,
+        );
+        return;
+    }
+
+    let font = Font::ui(10.5).weight(FontWeight::MEDIUM);
+    let head = t.playhead;
+    for block in blocks {
+        let left = lane_x + block.start * pps;
+        let right = left + ((block.end - block.start) * pps).max(2.0);
+        // Cull with the 4 pt slack the clips are culled with.
+        if right <= lane_x - 4.0 || left >= lane_right + 4.0 {
+            continue;
+        }
+        // `captionRect` then `insetBy(dx: min(0.5, w/4), dy: 3)`: a round end stays square where
+        // the lane cuts it.
+        let cut_left = left < lane_x;
+        let cut_right = right > lane_right;
+        let x0 = left.max(lane_x) + if cut_left { 0.0 } else { 0.5 };
+        let x1 = right.min(lane_right) - if cut_right { 0.0 } else { 0.5 };
+        let r = Rect::new(x0, row_y + 3.0, (x1 - x0).max(1.0), CAPTION_ROW - 6.0);
+        let radius = 5.0f32.min(r.w * 0.5);
+        let playing = head >= block.start && head < block.end;
+
+        let fill = if playing {
+            pal.raised_c().mix(pal.accent_c(), 0.16)
+        } else {
+            pal.raised_c()
+        };
+        frame.rect_corners(r, [radius; 4], fill, area);
+
+        // The words, inside the chip and cut by it.
+        if r.w > 18.0 {
+            frame.within(r, |frame| {
+                draw_caption_words(
+                    frame,
+                    font,
+                    (r.x.max(lane_x) + 6.0, r.y + r.h * 0.5 - 7.0),
+                    block.text,
+                    block.lit,
+                    pal.text_dim_c(),
+                    pal.accent_c(),
+                    area,
+                );
+            });
+        }
+        if playing {
+            outline(frame, r, radius, 1.0, pal.accent_c(), area);
+        }
+    }
+}
+
+/// Writes a caption's words: the ones not being said in `quiet`, the one that is in `loud`.
+///
+/// The runs are byte ranges of the whole text, drawn with [`Frame::text_in`], so they share one
+/// layout: the light word lands exactly where it would in the whole line, spacing and all.
+fn draw_caption_words(
+    frame: &mut Frame<'_>,
+    font: Font,
+    at: (f32, f32),
+    words: &str,
+    lit: Option<usize>,
+    quiet: Color,
+    loud: Color,
+    area: Rect,
+) {
+    let Some(lit) = lit else {
+        text(frame, font, at, words, quiet, area);
+        return;
+    };
+    let baseline = baseline_of(frame, font, at.1);
+
+    // The words, and the spaces between them, as (byte range, is-a-word).
+    let mut runs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut start = 0usize;
+    let mut space: Option<bool> = None;
+    for (i, ch) in words.char_indices() {
+        let now = ch.is_whitespace();
+        match space {
+            None => {
+                space = Some(now);
+                start = i;
+            }
+            Some(was) if was != now => {
+                runs.push((start..i, !was));
+                space = Some(now);
+                start = i;
+            }
+            _ => {}
+        }
+    }
+    if let Some(was) = space {
+        runs.push((start..words.len(), !was));
+    }
+
+    let mut pen = at.0;
+    let mut word = 0usize;
+    for (range, is_word) in runs {
+        let colour = if is_word && word == lit { loud } else { quiet };
+        pen = frame.text_in(font, (pen, baseline), words, range, colour, area);
+        if is_word {
+            word += 1;
+        }
+    }
 }
 
 // ——— The toolbar (`UI/TimelinePanel.swift:35`-`195`) ———
@@ -1426,10 +1638,15 @@ fn mask_corners(frame: &mut Frame<'_>, r: Rect, radius: f32, colour: Color) {
 /// Draws `text` as the canvas would at `cpui::Painter::text`: `(x, top)` of the line, not the
 /// baseline, so the two paths put a label in the same place.
 fn text(frame: &mut Frame<'_>, font: Font, at: (f32, f32), text: &str, colour: Color, area: Rect) {
+    let baseline = baseline_of(frame, font, at.1);
+    frame.text(font, (at.0, baseline), text, colour, area);
+}
+
+/// Where the baseline sits under a line's top, on the renderer's pixel grid.
+fn baseline_of(frame: &Frame<'_>, font: Font, top: f32) -> f32 {
     let scale = frame.scale();
     let ascent = frame.metrics(font).ascent;
-    let baseline = round_half_up((at.1 + ascent) * scale) / scale;
-    frame.text(font, (at.0, baseline), text, colour, area);
+    round_half_up((top + ascent) * scale) / scale
 }
 
 /// Rounds half up, as the renderer positions text: halves go away from zero.

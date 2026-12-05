@@ -27,7 +27,9 @@
 use crate::model::clip::Clip;
 use crate::model::id::Uuid;
 use crate::model::project::Project;
-use crate::ui::timeline::{DIVIDER, GAP, HEADER_WIDTH, ROW_HEIGHT, RULER, TOOLBAR, ZONE};
+use crate::ui::timeline::{
+    CAPTION_ROW, DIVIDER, GAP, HEADER_WIDTH, ROW_HEIGHT, RULER, TOOLBAR, ZONE,
+};
 
 /// How close to a clip's edge the pointer has to be to grab it, in points.
 pub const EDGE_PT: f32 = 6.0;
@@ -73,7 +75,12 @@ impl TimelineGeometry {
     pub fn new(project: &Project, lane_x: f32, pps: f32, top: f32) -> TimelineGeometry {
         let mut rows =
             Vec::with_capacity(project.video_tracks.len() + project.audio_tracks.len());
+        // A project with captions has the caption lane above the tracks; every row below it sits
+        // that much lower. (`TimelineLayout.swift:35`, `captionSpace`.)
         let mut y = top + ZONE;
+        if project.captions.is_some() {
+            y += CAPTION_ROW + GAP;
+        }
         for track in project.video_tracks.iter().rev() {
             rows.push(TrackRowGeometry {
                 track: track.id,

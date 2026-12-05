@@ -15,6 +15,12 @@ use crate::ui::{label_font, mono_font};
 pub const WIDTH: f32 = 320.0;
 const PAD: f32 = 19.0;
 const HEADER_HEIGHT: f32 = 50.0;
+/// Where the CAPTIONS group's label sits, under the header and the line that explains the empty
+/// panel: the same rhythm the clip groups keep (a label, a hairline, then a row every 26 points).
+const CAPTIONS_TOP: f32 = 112.0;
+/// The colour well a CAPTIONS row shows (`ColorField`'s own size).
+const SWATCH_W: f32 = 46.0;
+const SWATCH_H: f32 = 18.0;
 /// `Theme.label()`'s tracking.
 const KERN: f32 = 1.6;
 /// The height the mock's layout needs, header to the fade row.
@@ -33,6 +39,23 @@ pub struct Inspector<'a> {
     pub scale: f32,
     pub offset_x: i32,
     pub offset_y: i32,
+    /// The sequence's caption look, when it has a caption track: the CAPTIONS group shows it while
+    /// no clip is selected. Read only — this round draws the style, it does not write it back.
+    pub captions: Option<Captions>,
+}
+
+/// `CaptionStyle` as the panel draws it (`Model/Captions.swift:12`).
+#[derive(Debug, Clone, Copy)]
+pub struct Captions {
+    /// Point size against a 1080-pixel frame (`CaptionStyle.sizeRange`, 28…140).
+    pub size: f64,
+    /// The centre, as a fraction of the frame's height (10…95 % in the design).
+    pub y: f64,
+    /// Whether the word being said is lit.
+    pub highlight: bool,
+    pub text: Color,
+    pub highlight_colour: Color,
+    pub outline: bool,
 }
 
 pub fn draw(ui: &mut Ui<'_>, inspector: Inspector<'_>) {
@@ -44,7 +67,7 @@ pub fn draw(ui: &mut Ui<'_>, inspector: Inspector<'_>) {
         painter.rect(Rect::new(0.0, 0.0, 1.0, h), hairline(p, false));
 
         if inspector.clip_name.is_empty() {
-            draw_nothing_selected(&mut painter, w, p);
+            draw_nothing_selected(&mut painter, w, p, inspector.captions);
             return;
         }
 
@@ -61,8 +84,9 @@ pub fn draw(ui: &mut Ui<'_>, inspector: Inspector<'_>) {
     });
 }
 
-/// No selection: the panel keeps its header and says what to do.
-fn draw_nothing_selected(painter: &mut Painter<'_>, w: f32, p: Palette) {
+/// No selection: the panel keeps its header and says what to do, then shows the sequence's
+/// caption look when it has one (`Style`, `InspectorView.swift:137`-`162`).
+fn draw_nothing_selected(painter: &mut Painter<'_>, w: f32, p: Palette, captions: Option<Captions>) {
     clip_glyph(painter, p);
     put(
         painter,
@@ -84,6 +108,166 @@ fn draw_nothing_selected(painter: &mut Painter<'_>, w: f32, p: Palette) {
         "Select a clip to edit it",
         p.hint_c(),
     );
+
+    if let Some(captions) = captions {
+        draw_captions_group(painter, w, p, captions);
+    }
+}
+
+/// CAPTIONS: the sequence's caption look, laid out on the same grid the clip groups use — a
+/// tracked-out label, a row per setting, values right-aligned.
+fn draw_captions_group(painter: &mut Painter<'_>, w: f32, p: Palette, captions: Captions) {
+    spaced(
+        painter,
+        label_font(),
+        10.0,
+        PAD,
+        CAPTIONS_TOP,
+        "CAPTIONS",
+        KERN,
+        p.text_faint_c(),
+    );
+
+    let row_font = Font::ui(11.5);
+    let value_font = mono_font(11.0);
+    let track_x = PAD + 74.0;
+    let track_w = (w - PAD - 62.0 - track_x).max(20.0);
+    // The wells are right-aligned, so the switch beside one stands a little to its left.
+    let swatch_x = w - PAD - SWATCH_W;
+    let switch_x = swatch_x - 34.0;
+
+    // Size: 28…140 points against a 1080-pixel frame.
+    let size = captions.size.clamp(28.0, 140.0);
+    let size_fraction = ((size - 28.0) / (140.0 - 28.0)).clamp(0.0, 1.0) as f32;
+    caption_slider(
+        painter,
+        w,
+        p,
+        row_font,
+        value_font,
+        track_x,
+        track_w,
+        0,
+        "Size",
+        &format!("{}", size.round() as i32),
+        size_fraction,
+    );
+
+    // Position: how far down the frame the caption sits, as a percentage.
+    let percent = (captions.y * 100.0).clamp(10.0, 95.0);
+    let y_fraction = ((percent - 10.0) / (95.0 - 10.0)).clamp(0.0, 1.0) as f32;
+    caption_slider(
+        painter,
+        w,
+        p,
+        row_font,
+        value_font,
+        track_x,
+        track_w,
+        1,
+        "Position",
+        &format!("{}%", percent.round() as i32),
+        y_fraction,
+    );
+
+    // Text: the colour the words are written in.
+    caption_row_label(painter, p, row_font, 2, "Text");
+    caption_swatch(painter, p, caption_swatch_rect(w, 2), captions.text, true);
+
+    // Word highlight: the colour the word being said takes, and whether it takes one at all.
+    caption_row_label(painter, p, row_font, 3, "Highlight");
+    caption_switch(painter, p, switch_x, caption_row_y(3) - 6.0, captions.highlight);
+    caption_swatch(painter, p, caption_swatch_rect(w, 3), captions.highlight_colour, captions.highlight);
+
+    // Outline: whether the words are edged.
+    caption_row_label(painter, p, row_font, 4, "Outline");
+    caption_switch(painter, p, swatch_x, caption_row_y(4) - 6.0, captions.outline);
+
+    rule(painter, w, CAPTIONS_TOP + 5.0 * 26.0 + 4.0, p);
+}
+
+/// The baseline of one CAPTIONS row, counted from the group's label.
+fn caption_row_y(index: i32) -> f32 {
+    CAPTIONS_TOP + 22.0 + index as f32 * 26.0
+}
+
+/// A row's colour well, right-aligned in the panel.
+fn caption_swatch_rect(w: f32, index: i32) -> Rect {
+    Rect::new(w - PAD - SWATCH_W, caption_row_y(index) - 6.0, SWATCH_W, SWATCH_H)
+}
+
+/// A row's name, on the panel's left gutter.
+fn caption_row_label(painter: &mut Painter<'_>, p: Palette, font: Font, index: i32, name: &str) {
+    put(
+        painter,
+        font,
+        11.5,
+        PAD + 2.5,
+        caption_row_y(index) + 4.0,
+        name,
+        p.text_dim_c(),
+    );
+}
+
+/// A CAPTIONS row that is a slider and its value: the track, the knob, the number at the right.
+#[allow(clippy::too_many_arguments)]
+fn caption_slider(
+    painter: &mut Painter<'_>,
+    w: f32,
+    p: Palette,
+    row_font: Font,
+    value_font: Font,
+    track_x: f32,
+    track_w: f32,
+    index: i32,
+    name: &str,
+    value: &str,
+    fraction: f32,
+) {
+    let cy = caption_row_y(index);
+    caption_row_label(painter, p, row_font, index, name);
+
+    // The same track the transform group draws: quiet behind the knob, lit ahead of it.
+    painter.rounded(Rect::new(track_x, cy - 1.0, track_w, 2.0), 1.0, p.ink_at(0.12));
+    let knob_x = track_x + track_w * fraction;
+    painter.rounded(
+        Rect::new(track_x, cy - 1.0, (knob_x - track_x).max(0.0), 2.0),
+        1.0,
+        p.text_c(),
+    );
+    disc(painter, (knob_x, cy), 9.75, p.panel_c());
+    disc(painter, (knob_x, cy), 6.75, p.text_c());
+
+    let vw = painter.measure(value_font, value);
+    put(
+        painter,
+        value_font,
+        11.0,
+        w - PAD - vw,
+        cy + 4.0,
+        value,
+        p.text_c(),
+    );
+}
+
+/// A colour well, as `ColorField` draws it: the colour, a ring, and dimmed when it is off.
+fn caption_swatch(painter: &mut Painter<'_>, p: Palette, rect: Rect, colour: Color, on: bool) {
+    let shown = if on {
+        colour
+    } else {
+        colour.mix(p.panel_c(), 0.62)
+    };
+    painter.rounded(rect, 6.0, shown);
+    round_outline(painter, rect, 6.0, 1.0, p.ink_at(0.18));
+}
+
+/// A switch, drawn as the design's toggle: a track with the knob at the end it is set to.
+fn caption_switch(painter: &mut Painter<'_>, p: Palette, x: f32, y: f32, on: bool) {
+    let rect = Rect::new(x, y, 28.0, 14.0);
+    painter.rounded(rect, 7.0, if on { p.accent_c() } else { p.ink_at(0.12) });
+    let cx = if on { rect.x + rect.w - 7.0 } else { rect.x + 7.0 };
+    let knob = if on { p.on_text_c() } else { p.text_faint_c() };
+    disc(painter, (cx, rect.y + rect.h * 0.5), 5.0, knob);
 }
 
 /// The little frame glyph that marks the panel's subject.
