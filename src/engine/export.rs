@@ -383,21 +383,46 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         picture_labels.push(label);
     }
     if !picture_labels.is_empty() {
-        // Joining needs one input; with several, `concat` stitches them end to end.
+        // Joining needs one input. Two or more are stitched: with a transition they cross-fade
+        // over it, without one they meet at a cut.
         if picture_labels.len() == 1 {
-            graph.push(format!(
-                "[{}]null[v]",
-                picture_labels[0]
-            ));
+            graph.push(format!("[{}]null[v]", picture_labels[0]));
         } else {
-            let joined: String = picture_labels
-                .iter()
-                .map(|label| format!("[{label}]"))
-                .collect();
-            graph.push(format!(
-                "{joined}concat=n={}:v=1:a=0[v]",
-                picture_labels.len()
-            ));
+            let mut acc = picture_labels[0].clone();
+            let mut acc_duration = pictures[0].duration;
+            for (index, clip) in pictures.iter().enumerate().skip(1) {
+                let out = format!("x{index}");
+                let transition = clip.transition_in.map(|transition| {
+                    // A transition may not eat more than half of either clip.
+                    transition
+                        .duration
+                        .clamp(0.0, (acc_duration * 0.5).min(clip.duration * 0.5))
+                });
+                match transition {
+                    Some(duration) if duration > 1e-6 => {
+                        let kind = match clip.transition_in.map(|t| t.kind) {
+                            Some(crate::model::TransitionKind::DipToBlack) => "fadeblack",
+                            Some(crate::model::TransitionKind::Wipe) => "wipeleft",
+                            _ => "fade",
+                        };
+                        let offset = (acc_duration - duration).max(0.0);
+                        graph.push(format!(
+                            "[{acc}][{}]xfade=transition={kind}:duration={duration:.6}:offset={offset:.6}[{out}]",
+                            picture_labels[index]
+                        ));
+                        acc_duration = acc_duration + clip.duration - duration;
+                    }
+                    _ => {
+                        graph.push(format!(
+                            "[{acc}][{}]concat=n=2:v=1:a=0[{out}]",
+                            picture_labels[index]
+                        ));
+                        acc_duration += clip.duration;
+                    }
+                }
+                acc = out;
+            }
+            graph.push(format!("[{acc}]null[v]"));
         }
     }
 
