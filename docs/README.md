@@ -19,6 +19,9 @@ cargo build
 .\..\_build\target\debug\editroom.exe --open x.room --export out.mp4   # 用 ffmpeg 把剪辑导成 MP4
 .\..\_build\target\debug\editroom.exe --open x.room --export v.mp4 --shape vertical --loudness -14   # 竖版 + −14 LUFS
 .\..\_build\target\debug\editroom.exe --mcp x.room        # 在 stdin/stdout 上跑 MCP 服务端
+.\..\_build\target\debug\editroom.exe --transcribe clip.mp4             # faster-whisper 转写，缓存写在素材旁边
+.\..\_build\target\debug\editroom.exe --open x.room --captions --export out.mp4   # 烧录词级高亮字幕
+.\..\_build\target\debug\editroom.exe --open x.room --magic "fade in and slow it down" --export out.mp4
 .\..\_build\target\debug\editroom.exe --open x.room --export out.mp4   # 用 ffmpeg 把剪辑导成 MP4
 ```
 
@@ -61,7 +64,7 @@ docs/
 | M3 | FFmpeg 探测与取帧、波形峰值、播放时钟；编辑器改为 Project 驱动，预览显示真帧，`--open` 读 `.room` | **完成** |
 | M4 | 编辑交互：选择/拖动/裁剪/播放头/框选（`ui/hit.rs` 命中测试与手势机，已接入） | **完成** |
 | M5 | 导出：滤镜图合成、H.264/HEVC 编码、AAC 混音、按设计的码率；响度与 reframe 待补 | 进行中（--export 可用） |
-| M6 | 导出层：片段速度、转场、调色与色阶、文字/纯色层烧录（drawtext overlay）、区间裁切 | 进行中（速度曲线 ramp 与字幕轨待做） |
+| M6 | 导出层：速度、速度曲线（33 段分段常速）、转场、调色与色阶、文字/纯色层、字幕（词级高亮）、区间裁切 | **完成** |
 | M7 | MCP 服务端（58 工具/49 实现）+ Magic「Local」规划器：请求 → 编辑步骤 → 逐步应用 → 落盘/导出 | 进行中（AI 后端与字幕轨待做） |
 
 ## 现在的规模
