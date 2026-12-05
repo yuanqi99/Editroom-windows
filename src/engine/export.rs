@@ -200,6 +200,32 @@ impl Plan {
     }
 }
 
+/// Escapes a title for `drawtext`, which reads `'`, `:` and `%` as syntax.
+fn drawtext_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\'' => out.push_str("'\\''"),
+            ':' => out.push_str("\\:"),
+            '%' => out.push_str("\\%"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+/// The font a title is drawn with when it names none. Editroom falls back to the system font
+/// (`TextStyle.font_name` empty means exactly that); this is Windows' own UI face, and the filter
+/// needs the drive colon escaped.
+fn default_font() -> &'static str {
+    if cfg!(windows) {
+        r"C\:/Windows/Fonts/msyh.ttc"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    }
+}
+
 /// The `atempo` chain for a speed. One `atempo` only accepts 0.5…2, so a bigger change is made of
 /// several in a row: 4× becomes 2× then 2×.
 fn atempo_chain(speed: f64) -> String {
@@ -246,18 +272,39 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         return Err(ExportError::Empty);
     }
 
-    // The clips that fall inside the range, in timeline order: pictures by track from the bottom
-    // up, then sound.
+    // The clips that fall inside the range: the bottom video track is the picture everything else
+    // lies on, the tracks above it are drawn over that picture, and the audio is mixed separately.
     let in_range = |start: f64, end: f64| end > from + 1e-9 && start < to - 1e-9;
+    let bottom = project.video_tracks.first().map(|track| track.id);
 
     let mut pictures: Vec<&crate::model::Clip> = project
         .clips
         .iter()
         .filter(|clip| {
-            matches!(clip.kind, ClipKind::Video | ClipKind::Image) && in_range(clip.start, clip.end())
+            matches!(clip.kind, ClipKind::Video | ClipKind::Image)
+                && Some(clip.track_id) == bottom
+                && in_range(clip.start, clip.end())
         })
         .collect();
     pictures.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    // Titles and solids, and anything on a video track above the bottom one, are layers.
+    let mut layers: Vec<&crate::model::Clip> = project
+        .clips
+        .iter()
+        .filter(|clip| {
+            // Titles and solids are layers wherever they sit. A picture above the bottom track is
+            // a layer too, once its input is collected before the graph is built.
+            let track_index = project
+                .video_tracks
+                .iter()
+                .position(|track| track.id == clip.track_id);
+            let is_layer_kind = matches!(clip.kind, ClipKind::Text | ClipKind::Solid);
+            let above_bottom = track_index.is_some_and(|index| index > 0);
+            (is_layer_kind || above_bottom) && in_range(clip.start, clip.end())
+        })
+        .collect();
+    layers.sort_by(|a, b| a.start.total_cmp(&b.start));
 
     let mut sounds: Vec<&crate::model::Clip> = project
         .clips
@@ -266,7 +313,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         .collect();
     sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
 
-    if pictures.is_empty() && sounds.is_empty() {
+    if pictures.is_empty() && sounds.is_empty() && layers.is_empty() {
         return Err(ExportError::Empty);
     }
 
@@ -386,7 +433,7 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         // Joining needs one input. Two or more are stitched: with a transition they cross-fade
         // over it, without one they meet at a cut.
         if picture_labels.len() == 1 {
-            graph.push(format!("[{}]null[v]", picture_labels[0]));
+            graph.push(format!("[{}]null[vbase]", picture_labels[0]));
         } else {
             let mut acc = picture_labels[0].clone();
             let mut acc_duration = pictures[0].duration;
@@ -422,8 +469,115 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
                 }
                 acc = out;
             }
-            graph.push(format!("[{acc}]null[v]"));
+            graph.push(format!("[{acc}]null[vbase]"));
         }
+    }
+
+    // The layers over the picture: titles drawn with `drawtext`, and solids as flat colour. Each
+    // one is a transparent canvas the length of the export, dropped on the base where its clip is.
+    // This is the Windows answer to Editroom's composition layers (`CompositionBuilder.swift:74`).
+    let mut top = if picture_labels.is_empty() {
+        // Nothing underneath: a black canvas holds the layers' place.
+        graph.push(format!(
+            "color=c=black:s={width}x{height}:r={fps:.6}:d={total:.6}[vbase]",
+            total = to - from
+        ));
+        "vbase".to_string()
+    } else {
+        "vbase".to_string()
+    };
+    for (index, clip) in layers.iter().enumerate() {
+        let start = (clip.start - from).max(0.0);
+        let end = (clip.end() - from).min(to - from);
+        if end <= start {
+            continue;
+        }
+        let label = format!("lay{index}");
+        let layer = match clip.kind {
+            ClipKind::Text => {
+                let style = &clip.text;
+                let size = (style.size / 1080.0 * f64::from(height)).max(1.0);
+                let colour = format!(
+                    "0x{:02X}{:02X}{:02X}@{:.3}",
+                    (style.color.r * 255.0).round() as u8,
+                    (style.color.g * 255.0).round() as u8,
+                    (style.color.b * 255.0).round() as u8,
+                    style.color.a.clamp(0.0, 1.0)
+                );
+                let (bx, by) = (
+                    style.x.clamp(0.0, 1.0),
+                    style.y.clamp(0.0, 1.0),
+                );
+                let mut draw = format!(
+                    "color=c=black@0.0:s={width}x{height}:r={fps:.6}:d={:.6},format=yuva420p,\
+drawtext=text='{text}':fontfile='{font}':fontsize={size:.2}:fontcolor={colour}:\
+x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
+                    to - from,
+                    text = drawtext_escape(&style.string),
+                    font = default_font(),
+                );
+                if let Some(outline) = style.outline.filter(|outline| outline.on) {
+                    draw.push_str(&format!(
+                        ":borderw={:.1}:bordercolor=0x{:02X}{:02X}{:02X}",
+                        outline.width / 1080.0 * f64::from(height),
+                        (outline.color.r * 255.0) as u8,
+                        (outline.color.g * 255.0) as u8,
+                        (outline.color.b * 255.0) as u8
+                    ));
+                }
+                draw
+            }
+            ClipKind::Solid => format!(
+                "color=c=0x{:02X}{:02X}{:02X}@1.0:s={width}x{height}:r={fps:.6}:d={:.6}",
+                (clip.color.r * 255.0).round() as u8,
+                (clip.color.g * 255.0).round() as u8,
+                (clip.color.b * 255.0).round() as u8,
+                to - from
+            ),
+            // A picture on an upper track is drawn over the base where it sits.
+            _ => {
+                let Some(asset) = clip.asset_id.and_then(|id| project.asset(id)) else {
+                    continue;
+                };
+                let path = PathBuf::from(asset.url());
+                if !path.exists() {
+                    continue;
+                }
+                // Extra inputs are appended after the picture and sound ones.
+                let input_index = inputs.len();
+                inputs.push(Input {
+                    path,
+                    source_start: clip.source_start,
+                    duration: clip.duration,
+                    speed: clip.speed.max(0.01),
+                    gain_db: clip.gain_db,
+                    fade_in: clip.fade_in,
+                    fade_out: clip.fade_out,
+                    video: true,
+                });
+                graph.push(format!(
+                    "[{input_index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:\
+flags=lanczos,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.6},\
+setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
+                ));
+                // Already pushed, so the overlay below names it.
+                graph.push(format!(
+                    "[{top}][{label}]overlay=0:0:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vtop{index}]"
+                ));
+                top = format!("vtop{index}");
+                continue;
+            }
+        };
+        graph.push(format!(
+            "{layer},setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
+        ));
+        graph.push(format!(
+            "[{top}][{label}]overlay=0:0:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vtop{index}]"
+        ));
+        top = format!("vtop{index}");
+    }
+    if !picture_labels.is_empty() || !layers.is_empty() {
+        graph.push(format!("[{top}]null[v]"));
     }
 
     let mut sound_labels: Vec<String> = Vec::new();
@@ -473,7 +627,7 @@ volume={:.3}dB,{tempo}atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
         args.push(graph.join(";"));
     }
 
-    if !picture_labels.is_empty() {
+    if !picture_labels.is_empty() || !layers.is_empty() {
         args.push("-map".into());
         args.push("[v]".into());
     }
@@ -482,7 +636,7 @@ volume={:.3}dB,{tempo}atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
         args.push("[a]".into());
     }
 
-    if !picture_labels.is_empty() {
+    if !picture_labels.is_empty() || !layers.is_empty() {
         args.push("-c:v".into());
         args.push(settings.codec.encoder().into());
         args.push("-b:v".into());
