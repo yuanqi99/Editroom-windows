@@ -468,7 +468,14 @@ fn project_json(session: &EditorSession) -> Value {
 fn track_rows(project: &Project) -> Vec<Value> {
     let mut rows = Vec::with_capacity(project.video_tracks.len() + project.audio_tracks.len());
     let count = |id: Uuid| project.clips.iter().filter(|clip| clip.track_id == id).count();
+    let ducking = |track: &Track| {
+        (
+            track.duck_under.map(|id| track_name(project, id)),
+            round3(track.duck_db),
+        )
+    };
     for (index, track) in project.video_tracks.iter().enumerate() {
+        let (duck_under, duck_db) = ducking(track);
         rows.push(json!({
             "track": format!("V{}", index + 1),
             "kind": "video",
@@ -477,10 +484,13 @@ fn track_rows(project: &Project) -> Vec<Value> {
             "solo": track.solo,
             "locked": track.locked,
             "gain_db": round3(track.gain_db),
+            "duck_under": duck_under,
+            "duck_db": duck_db,
             "clips": count(track.id),
         }));
     }
     for (index, track) in project.audio_tracks.iter().enumerate() {
+        let (duck_under, duck_db) = ducking(track);
         rows.push(json!({
             "track": format!("A{}", index + 1),
             "kind": "audio",
@@ -489,6 +499,8 @@ fn track_rows(project: &Project) -> Vec<Value> {
             "solo": track.solo,
             "locked": track.locked,
             "gain_db": round3(track.gain_db),
+            "duck_under": duck_under,
+            "duck_db": duck_db,
             "clips": count(track.id),
         }));
     }

@@ -203,6 +203,15 @@ impl Plan {
     }
 }
 
+/// The part of `clip` that falls inside `from`…`to`, as the source in-point and the length to play.
+/// A clip that starts before the range begins plays from where the range cuts in.
+fn clip_within(clip: &crate::model::Clip, from: f64, to: f64) -> (f64, f64) {
+    let start = clip.start.max(from);
+    let end = clip.end().min(to);
+    let into = ((start - clip.start) * clip.speed.max(0.01)).max(0.0);
+    (clip.source_start + into, (end - start).max(0.0))
+}
+
 /// Escapes a title for `drawtext`, which reads `'`, `:` and `%` as syntax.
 fn drawtext_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -331,14 +340,17 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         if !path.exists() {
             return Err(ExportError::Missing(path.display().to_string()));
         }
+        // Trimmed to the export range: a clip that hangs past it keeps only the part inside, and
+        // its source in-point moves with the trim.
+        let (source_start, duration) = clip_within(clip, from, to);
         inputs.push(Input {
             path,
-            source_start: clip.source_start,
-            duration: clip.duration,
+            source_start,
+            duration,
             speed: clip.speed.max(0.01),
             gain_db: clip.gain_db,
-            fade_in: clip.fade_in,
-            fade_out: clip.fade_out,
+            fade_in: clip.fade_in.min(duration),
+            fade_out: clip.fade_out.min(duration),
             video: true,
             grade: clip.grade.clone(),
             levels: clip.levels,
@@ -353,14 +365,15 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         if !path.exists() {
             return Err(ExportError::Missing(path.display().to_string()));
         }
+        let (source_start, duration) = clip_within(clip, from, to);
         inputs.push(Input {
             path,
-            source_start: clip.source_start,
-            duration: clip.duration,
+            source_start,
+            duration,
             speed: clip.speed.max(0.01),
             gain_db: clip.gain_db,
-            fade_in: clip.fade_in,
-            fade_out: clip.fade_out,
+            fade_in: clip.fade_in.min(duration),
+            fade_out: clip.fade_out.min(duration),
             video: false,
             grade: None,
             levels: None,
