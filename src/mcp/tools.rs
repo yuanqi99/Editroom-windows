@@ -63,6 +63,11 @@ pub struct EditorSession {
     pub history: History,
     /// The file to write after every change; `None` for a session that began without one.
     pub path: Option<PathBuf>,
+    /// When `true` (headless `--mcp` stdio mode), every mutating tool automatically saves to `path`.
+    /// When `false` (live GUI HTTP MCP mode), edits update the in-memory GUI timeline and mark it
+    /// dirty without failing individual tool calls on transient disk/sandbox locks; explicit
+    /// `save_project` and GUI `Ctrl+S` still write to disk.
+    pub auto_save: bool,
     /// What the project is called, taken from its file name.
     pub name: String,
     /// The playhead. Nothing plays here — there is no window — but `playback` moves it and keeps it
@@ -100,6 +105,7 @@ impl EditorSession {
                     project: document.project,
                     history: History::new(),
                     path: Some(path),
+                    auto_save: true,
                     name,
                     clock: engine::Clock::new(fps),
                     last_export: None,
@@ -112,6 +118,7 @@ impl EditorSession {
                     project: Project::default(),
                     history: History::new(),
                     path: None,
+                    auto_save: true,
                     name: "Untitled".to_owned(),
                     clock: engine::Clock::new(30.0),
                     last_export: None,
@@ -130,13 +137,23 @@ impl EditorSession {
         file::save(&path, &mut self.project)
             .map_err(|error| format!("cannot save {}: {error}", path.display()))
     }
+
+    /// Saves automatically after a mutation when `auto_save` is enabled (headless `--mcp` mode).
+    pub fn auto_save(&mut self) -> Result<(), String> {
+        if self.auto_save {
+            self.save()
+        } else {
+            Ok(())
+        }
+    }
 }
 
-/// Runs `step` as one undoable change and writes the project back. Every edit in this module goes
-/// through here, which is what makes `undo` put exactly one tool call back.
+/// Runs `step` as one undoable change and writes the project back when `auto_save` is enabled.
+/// Every edit in this module goes through here, which is what makes `undo` put exactly one tool
+/// call back.
 fn change<R>(session: &mut EditorSession, step: impl FnOnce(&mut Project) -> R) -> Result<R, String> {
     let result = session.history.mutate(&mut session.project, step);
-    session.save()?;
+    session.auto_save()?;
     Ok(result)
 }
 
@@ -1861,7 +1878,7 @@ fn history_step(session: &mut EditorSession, redo: bool) -> Result<CallToolResul
             "Nothing to undo.".to_owned()
         });
     }
-    session.save()?;
+    session.auto_save()?;
     let clips = session.project.clips.len();
     Ok(CallToolResult::text(format!(
         "Done. {clips} clip{} on the timeline.",
@@ -4901,7 +4918,7 @@ fn auto_edit(session: &mut EditorSession, args: &Value) -> Result<CallToolResult
     let plan = magic::plan(&prompt, &session.project);
     let labels: Vec<String> = plan.edits.iter().map(|edit| edit.label().to_owned()).collect();
     let outcome = magic::apply(&mut session.project, &mut session.history, &plan.edits);
-    session.save()?;
+    session.auto_save()?;
     let mut body = json!({
         "prompt": prompt,
         "plan": labels,

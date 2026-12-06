@@ -466,6 +466,7 @@ fn try_stateless_mcp(body: &str) -> Option<(Option<String>, bool)> {
         project: crate::model::Project::default(),
         history: crate::model::History::new(),
         path: None,
+        auto_save: false,
         name: "Editroom".to_owned(),
         clock: crate::engine::Clock::new(30.0),
         last_export: None,

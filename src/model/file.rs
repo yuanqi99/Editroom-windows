@@ -225,14 +225,51 @@ fn parent_dir(path: &Path) -> &Path {
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temp = parent_dir(path).join(format!(".editroom-{}.tmp", Uuid::new()));
-    let mut file = File::create_new(&temp)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    let temp_attempt = (|| -> io::Result<()> {
+        let mut file = File::create_new(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // On Windows, Defender / Search Indexer / Explorer can briefly lock a freshly written or
+        // target `.room` file for a few milliseconds, causing `MoveFileExW` to fail with
+        // `ERROR_ACCESS_DENIED` (os error 5). Retry briefly before giving up.
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&temp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(err);
+                    thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+    })();
+    match temp_attempt {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&temp);
+            // If temp-file creation or atomic replace hit PermissionDenied (e.g. restricted ACLs
+            // that allow modifying the target file but forbid sibling temp creation/delete, or a
+            // persistent antivirus rename lock), fall back to direct in-place write.
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                for attempt in 0..4 {
+                    match fs::write(path, bytes) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 3 => {
+                            thread::sleep(std::time::Duration::from_millis(30 * (attempt + 1)));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(err)
+        }
     }
-    result
 }
 
 /// A recovery copy is independent of the manually saved .room file.
