@@ -27,6 +27,8 @@
 
 > [!NOTE]
 > **Unofficial Community Port:** This project is an independent, unofficial Windows port of Robbie Tilton's open-source macOS editor [Editroom](https://github.com/robbietilton/Editroom) (MIT), rebuilt from scratch in pure Rust. It is not affiliated with or endorsed by Wonder Assembly LLC.
+>
+> **Work in Progress:** This project is still early and definitely has rough edges. If you run into any bugs, crashes, or missing details, please feel free to [open an Issue](https://github.com/yuanqi99/Editroom-windows/issues) — I review them carefully whenever I have time!
 
 ## What it does
 

@@ -27,6 +27,8 @@
 
 > [!NOTE]
 > **非官方社区移植声明**：本项目是 Robbie Tilton 开源 macOS 剪辑器 [Editroom](https://github.com/robbietilton/Editroom)（MIT 协议）的**独立非官方 Windows 社区移植版**，采用纯 Rust 从零重写，与原作者及 Wonder Assembly LLC 无隶属或背书关系。
+>
+> **持续打磨中**：该项目目前还有很多瑕疵，欢迎随时提交 [Issues](https://github.com/yuanqi99/Editroom-windows/issues) 反馈 Bug 或建议，我有空会仔细查看并逐步修复！
 
 ## 它是做什么的
 
