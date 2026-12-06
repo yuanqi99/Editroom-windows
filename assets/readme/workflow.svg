@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1120" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E0E12"/>
+      <stop offset="100%" stop-color="#16161E"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF5A36"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="1120" height="300" rx="18" fill="url(#bg)" stroke="#272732" stroke-width="1.5"/>
+
+  <!-- Step 1 -->
+  <rect x="28" y="46" width="224" height="208" rx="14" fill="#181820" stroke="#2D2D3B" stroke-width="1.2"/>
+  <rect x="44" y="64" width="68" height="22" rx="6" fill="#242432"/>
+  <text x="78" y="79" fill="#A1A1B5" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600" text-anchor="middle">STEP 01</text>
+  <text x="44" y="114" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Prompt &amp; Media</text>
+  <text x="44" y="138" fill="#9CA3AF" font-family="Segoe UI, Arial, sans-serif" font-size="12">Codex · Claude · Gemini</text>
+  <rect x="44" y="158" width="192" height="34" rx="8" fill="#111117" stroke="#2A2A36"/>
+  <text x="54" y="179" fill="#E5E7EB" font-family="Consolas, monospace" font-size="11">"Cut 9:16, add B-roll</text>
+  <rect x="44" y="198" width="192" height="36" rx="8" fill="#111117" stroke="#2A2A36"/>
+  <text x="54" y="220" fill="#10A37F" font-family="Consolas, monospace" font-size="11"> + captions + -14 LUFS"</text>
+
+  <!-- Arrow 1 -->
+  <path d="M258 150H292" stroke="#525266" stroke-width="2" stroke-linecap="round"/>
+  <path d="M286 144L294 150L286 156" stroke="#525266" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 2 -->
+  <rect x="300" y="46" width="236" height="208" rx="14" fill="#181820" stroke="#2D2D3B" stroke-width="1.2"/>
+  <rect x="316" y="64" width="128" height="22" rx="6" fill="#10A37F" fill-opacity="0.18"/>
+  <text x="380" y="79" fill="#34D399" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" text-anchor="middle">58 LIVE MCP TOOLS</text>
+  <text x="316" y="114" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Multi-Agent MCP</text>
+  <text x="316" y="138" fill="#9CA3AF" font-family="Segoe UI, Arial, sans-serif" font-size="12">127.0.0.1:47920 · HTTP / Stdio</text>
+  <rect x="316" y="156" width="96" height="26" rx="6" fill="#10A37F"/>
+  <text x="364" y="173" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">ChatGPT</text>
+  <rect x="422" y="156" width="96" height="26" rx="6" fill="#E07352"/>
+  <text x="470" y="173" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">Claude</text>
+  <rect x="316" y="190" width="96" height="26" rx="6" fill="#7C5CFF"/>
+  <text x="364" y="207" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">Gemini</text>
+  <rect x="422" y="190" width="96" height="26" rx="6" fill="#F4F4F6"/>
+  <text x="470" y="207" fill="#18181B" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle">Local</text>
+  <text x="316" y="238" fill="#9CA3AF" font-family="Consolas, monospace" font-size="10.5">look_at_media · get_frame · cut</text>
+
+  <!-- Arrow 2 -->
+  <path d="M542 150H576" stroke="#525266" stroke-width="2" stroke-linecap="round"/>
+  <path d="M570 144L578 150L570 156" stroke="#525266" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 3 -->
+  <rect x="584" y="46" width="258" height="208" rx="14" fill="#181820" stroke="#FF5A36" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="600" y="64" width="146" height="22" rx="6" fill="#FF5A36" fill-opacity="0.18"/>
+  <text x="673" y="79" fill="#FF7A59" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" text-anchor="middle">EDITROOM WINDOWS</text>
+  <text x="600" y="114" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Live Multi-Track GUI</text>
+  <!-- Mini timeline visual -->
+  <rect x="600" y="132" width="226" height="20" rx="5" fill="#232330"/>
+  <rect x="628" y="135" width="76" height="14" rx="4" fill="#7C5CFF"/>
+  <text x="666" y="146" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="9.5" font-weight="600" text-anchor="middle">V3 Title</text>
+  <rect x="600" y="158" width="226" height="24" rx="5" fill="#232330"/>
+  <rect x="660" y="161" width="92" height="18" rx="4" fill="#E07352"/>
+  <text x="706" y="173" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="9.5" font-weight="600" text-anchor="middle">V2 Remotion</text>
+  <rect x="600" y="188" width="226" height="24" rx="5" fill="#232330"/>
+  <rect x="604" y="191" width="110" height="18" rx="4" fill="#3B82F6"/>
+  <rect x="718" y="191" width="104" height="18" rx="4" fill="#2563EB"/>
+  <rect x="600" y="218" width="226" height="20" rx="5" fill="#232330"/>
+  <rect x="604" y="221" width="218" height="14" rx="4" fill="#10A37F" fill-opacity="0.75"/>
+  <!-- Playhead -->
+  <rect x="698" y="126" width="2" height="116" fill="#FF5A36"/>
+  <rect x="693" y="122" width="12" height="8" rx="2" fill="#FF5A36"/>
+
+  <!-- Arrow 3 -->
+  <path d="M848 150H882" stroke="#525266" stroke-width="2" stroke-linecap="round"/>
+  <path d="M876 144L884 150L876 156" stroke="#525266" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 4 -->
+  <rect x="890" y="46" width="202" height="208" rx="14" fill="#181820" stroke="#2D2D3B" stroke-width="1.2"/>
+  <rect x="906" y="64" width="76" height="22" rx="6" fill="url(#accent)"/>
+  <text x="944" y="79" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="700" text-anchor="middle">DELIVERY</text>
+  <text x="906" y="114" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">Edit &amp; Export</text>
+  <text x="906" y="144" fill="#E5E7EB" font-family="Segoe UI, Arial, sans-serif" font-size="12.5">• Editable .room</text>
+  <text x="906" y="170" fill="#E5E7EB" font-family="Segoe UI, Arial, sans-serif" font-size="12.5">• MP4 (H.264/HEVC/NVENC)</text>
+  <text x="906" y="196" fill="#E5E7EB" font-family="Segoe UI, Arial, sans-serif" font-size="12.5">• 2-Pass -14 LUFS</text>
+  <text x="906" y="222" fill="#E5E7EB" font-family="Segoe UI, Arial, sans-serif" font-size="12.5">• 9:16 / 1:1 / FCPXML</text>
+</svg>
