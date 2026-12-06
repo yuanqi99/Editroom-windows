@@ -17,13 +17,16 @@
 [![MCP](https://img.shields.io/badge/MCP-58%20Live%20Tools-7c5cff)](#connect-your-ai-agent)
 [![Codex](https://img.shields.io/badge/Codex-Streamable%20HTTP-10a37f)](#connect-your-ai-agent)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-MCP%20Bridge-d97757)](#connect-your-ai-agent)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/robbietilton/Editroom/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 <img src="./assets/readme/workflow.svg" width="100%" alt="Editroom for Windows workflow: Natural language prompt & media → 58 Live MCP tools with multi-color concurrent AI cursors → Native Windows multi-track timeline → Editable .room, MP4 (-14 LUFS), multi-aspect exports and FCPXML 1.10">
 
 [**⚡ Quick Start**](#quick-start) · [**🤖 Connect Codex / Claude / Antigravity**](#connect-your-ai-agent) · [**🎬 Hybrid Remotion / HyperFrames Workflow**](#hybrid-motion-workflow) · [**📦 Build from Source**](#building-from-source)
 
 </div>
+
+> [!NOTE]
+> **Unofficial Community Port:** This project is an independent, unofficial Windows port of Robbie Tilton's open-source macOS editor [Editroom](https://github.com/robbietilton/Editroom) (MIT), rebuilt from scratch in pure Rust. It is not affiliated with or endorsed by Wonder Assembly LLC.
 
 ## What it does
 
@@ -240,9 +243,9 @@ cargo build --release
 
 ## License
 
-- Source code & documentation: **MIT License**.
-- Format-compatible with macOS [Editroom](https://github.com/robbietilton/Editroom) (MIT).
-- External tools invoked at runtime ([FFmpeg](https://ffmpeg.org), optional [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper)) retain their respective licenses.
+- Source code & documentation: **[MIT License](LICENSE)** (preserving the original MIT notice of Wonder Assembly LLC).
+- Third-party notices (including GPLv3 source links for the optional bundled FFmpeg binaries in `-full.zip`): see **[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)**.
+- External tools invoked as independent subprocesses ([FFmpeg](https://ffmpeg.org), optional [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper)) retain their respective licenses.
 
 ## Acknowledgements
 

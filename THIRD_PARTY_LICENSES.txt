@@ -1,0 +1,36 @@
+Third-Party Licenses & Notices
+==============================
+
+Editroom for Windows ("Editroom-windows") is an unofficial community Windows
+port inspired by and `.room`-format compatible with macOS Editroom. It is not
+affiliated with, endorsed by, or sponsored by Wonder Assembly LLC or Robbie
+Tilton.
+
+1. Editroom (macOS Original)
+   - Author / Copyright: Copyright (c) 2026 Wonder Assembly LLC (Robbie Tilton)
+   - Repository: https://github.com/robbietilton/Editroom
+   - License: MIT License (included in LICENSE)
+
+2. cpui
+   - Repository: https://github.com/DEEIX-AI/cpui
+   - Used as the Rust immediate-mode UI framework.
+
+3. serde & serde_json
+   - Repository: https://github.com/serde-rs/serde
+   - License: Dual-licensed under MIT or Apache-2.0.
+
+4. FFmpeg / FFprobe (External Subprocess; Bundled Only in `-full` Portable Zip)
+   - Editroom invokes `ffmpeg.exe` and `ffprobe.exe` strictly as separate,
+     independent child processes (not linked into `Editroom.exe`).
+   - The optional `Editroom-v0.1.0-windows-x64-full.zip` archive bundles
+     unmodified Windows binaries of FFmpeg 8.1.1 (`8.1.1-full_build` by
+     Gyan.dev), which are distributed under the GNU General Public License
+     version 3 (GPLv3) or later.
+   - FFmpeg Homepage & Source Code: https://ffmpeg.org/download.html
+   - FFmpeg Git Repository: https://git.ffmpeg.org/ffmpeg.git
+   - Windows Build & Build Scripts: https://www.gyan.dev/ffmpeg/builds/
+   - Full GPLv3 License Text: https://www.gnu.org/licenses/gpl-3.0.txt
+
+5. Faster-Whisper (Optional External CLI, Not Bundled)
+   - Repository: https://github.com/SYSTRAN/faster-whisper
+   - License: MIT License.

@@ -17,13 +17,16 @@
 [![MCP](https://img.shields.io/badge/MCP-58%20%E4%B8%AA%E6%B4%BB%E4%BD%93%E5%B7%A5%E5%85%B7-7c5cff)](#连接你的-ai-agent)
 [![Codex](https://img.shields.io/badge/Codex-Streamable%20HTTP-10a37f)](#连接你的-ai-agent)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-MCP%20%E6%A1%A5%E6%8E%A5-d97757)](#连接你的-ai-agent)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/robbietilton/Editroom/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 <img src="./assets/readme/workflow.svg" width="100%" alt="Editroom for Windows 工作流：自然语言与素材 → 58 个活体 MCP 工具与多并发分色 AI 光标 → 原生 Windows 多轨时间轴 → 可编辑 .room 工程、两遍 -14 LUFS MP4、多画幅批量导出与 FCPXML 1.10">
 
 [**⚡ 快速开始**](#快速开始) · [**🤖 接入 Codex / Claude / Antigravity**](#连接你的-ai-agent) · [**🎬 联动 Remotion / HyperFrames**](#联动-remotion--hyperframes-混合工作流) · [**📦 从源码构建**](#从源码构建)
 
 </div>
+
+> [!NOTE]
+> **非官方社区移植声明**：本项目是 Robbie Tilton 开源 macOS 剪辑器 [Editroom](https://github.com/robbietilton/Editroom)（MIT 协议）的**独立非官方 Windows 社区移植版**，采用纯 Rust 从零重写，与原作者及 Wonder Assembly LLC 无隶属或背书关系。
 
 ## 它是做什么的
 
@@ -238,9 +241,9 @@ cargo build --release
 
 ## 开源协议
 
-- 代码与文档：**MIT License**。
-- 与 Robbie Tilton 的 macOS 原版 [Editroom](https://github.com/robbietilton/Editroom)（MIT）保持 `.room` 工程格式兼容。
-- 运行时外部调用的工具（[FFmpeg](https://ffmpeg.org)、可选 [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper)）遵循其各自原有协议。
+- 代码与文档：**[MIT License](LICENSE)**（完整保留原版 Wonder Assembly LLC 的 MIT 版权声明）。
+- 第三方组件与许可证声明（含 `-full.zip` 可选随包分发的独立 FFmpeg GPLv3 二进制及源码获取地址）：见 **[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)**。
+- 运行时作为独立子进程调用的工具（[FFmpeg](https://ffmpeg.org)、可选 [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper)）遵循其各自原有协议。
 
 ## 致谢
 
