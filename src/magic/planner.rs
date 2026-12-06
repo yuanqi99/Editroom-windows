@@ -38,6 +38,26 @@ pub enum Edit {
         kind: TransitionKind,
         duration: f64,
     },
+    /// Apply a built-in look or LUT to a clip (`ColorGrade.look`).
+    Grade { clip: Uuid, look: String },
+    /// Apply or clear an animated Ken Burns / punch-in zoom move (`Magic/LocalZoom.swift`).
+    Zoom {
+        clip: Uuid,
+        mode: Option<crate::model::ZoomMode>,
+        amount: f64,
+    },
+    /// Apply or clear a speed ramp curve (`Magic/LocalRamp.swift`).
+    SpeedRamp {
+        clip: Uuid,
+        ramp: Option<crate::model::SpeedRamp>,
+    },
+    /// Enable or disable auto-captions track (`Magic/LocalCaptions.swift`).
+    SetCaptions { enable: bool },
+    /// Remove silent pause intervals `[start_timeline, end_timeline]` from a spoken clip (`Magic/LocalSpeech.swift`).
+    RemoveSilence {
+        clip: Uuid,
+        gaps: Vec<(f64, f64)>,
+    },
 }
 
 impl Edit {
@@ -55,6 +75,44 @@ impl Edit {
             Edit::FadeOut { .. } => "Fade out",
             Edit::Title { .. } => "Add a title",
             Edit::Transition { .. } => "Add a transition",
+            Edit::Grade { .. } => "Apply color look",
+            Edit::Zoom { .. } => "Add zoom motion",
+            Edit::SpeedRamp { .. } => "Add speed ramp",
+            Edit::SetCaptions { enable: true } => "Enable captions",
+            Edit::SetCaptions { enable: false } => "Remove captions",
+            Edit::RemoveSilence { .. } => "Remove silent pauses",
+        }
+    }
+
+    /// Primary clip targeted by this edit, used to aim live AI cursors on the timeline.
+    pub fn target_clip(&self) -> Option<Uuid> {
+        match self {
+            Edit::TrimHead { clip, .. }
+            | Edit::TrimTail { clip, .. }
+            | Edit::Move { clip, .. }
+            | Edit::Blade { clip, .. }
+            | Edit::SetSpeed { clip, .. }
+            | Edit::Gain { clip, .. }
+            | Edit::FadeIn { clip, .. }
+            | Edit::FadeOut { clip, .. }
+            | Edit::Transition { clip, .. }
+            | Edit::Grade { clip, .. }
+            | Edit::Zoom { clip, .. }
+            | Edit::SpeedRamp { clip, .. }
+            | Edit::RemoveSilence { clip, .. } => Some(*clip),
+            Edit::Remove { clips } => clips.first().copied(),
+            Edit::Title { .. } | Edit::SetCaptions { .. } => None,
+        }
+    }
+
+    /// Explicit timeline second associated with this edit, if any.
+    pub fn target_time(&self) -> Option<f64> {
+        match self {
+            Edit::TrimHead { at, .. }
+            | Edit::TrimTail { at, .. }
+            | Edit::Blade { at, .. }
+            | Edit::Title { at, .. } => Some(*at),
+            _ => None,
         }
     }
 }
@@ -80,21 +138,78 @@ pub fn plan(request: &str, project: &Project) -> Plan {
     let words: Vec<&str> = request.split_whitespace().collect();
     let duration = project.duration();
 
-    // The clips a bare request acts on: everything on the bottom video track, in order.
+    // Resolve `@mentions` against project assets (`DL-070`): when the user names one or more
+    // `@asset` tokens, scope picture edits to clips referencing those assets.
+    let mut mentioned_assets: Vec<Uuid> = Vec::new();
+    let mut unresolved_mentions: Vec<String> = Vec::new();
+    for word in &words {
+        if let Some(raw) = word.strip_prefix('@') {
+            let clean = raw
+                .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?'))
+                .to_lowercase();
+            if clean.is_empty()
+                || matches!(
+                    clean.as_str(),
+                    "selected" | "playhead" | "in-out" | "选中片段" | "播放头" | "出入点"
+                )
+            {
+                continue;
+            }
+            let matched: Vec<Uuid> = project
+                .assets
+                .iter()
+                .filter(|a| a.name.to_lowercase().contains(&clean))
+                .map(|a| a.id)
+                .collect();
+            if matched.is_empty() {
+                unresolved_mentions.push((*word).to_string());
+            } else {
+                for id in matched {
+                    if !mentioned_assets.contains(&id) {
+                        mentioned_assets.push(id);
+                    }
+                }
+                plan.understood.push(format!("target {word}"));
+            }
+        }
+    }
+
+    // The clips a bare request acts on: everything on the bottom video track, or clips matching
+    // explicit `@asset` mentions.
     let bottom = project.video_tracks.first().map(|track| track.id);
-    let pictures: Vec<Uuid> = bottom
-        .map(|track| {
-            clips_on(project, track)
-                .into_iter()
-                .map(|clip| clip.id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut pictures: Vec<Uuid> = if !mentioned_assets.is_empty() {
+        project
+            .clips
+            .iter()
+            .filter(|c| {
+                c.kind != crate::model::clip::ClipKind::Audio
+                    && c.asset_id.is_some_and(|aid| mentioned_assets.contains(&aid))
+            })
+            .map(|c| c.id)
+            .collect()
+    } else {
+        bottom
+            .map(|track| {
+                clips_on(project, track)
+                    .into_iter()
+                    .map(|clip| clip.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if pictures.is_empty() {
+        pictures = project
+            .clips
+            .iter()
+            .filter(|c| c.kind != crate::model::clip::ClipKind::Audio)
+            .map(|c| c.id)
+            .collect();
+    }
     let first = pictures.first().copied();
     let last = pictures.last().copied();
 
     // Fades: "fade in", "fade out", "fade to black between the shots".
-    if text.contains("fade in") || text.contains("fade-in") {
+    if text.contains("fade in") || text.contains("fade-in") || text.contains("淡入") {
         let seconds = seconds_after(&text, "fade in").unwrap_or(0.5);
         for clip in pictures.iter().take(1) {
             plan.edits.push(Edit::FadeIn {
@@ -104,14 +219,19 @@ pub fn plan(request: &str, project: &Project) -> Plan {
         }
         plan.understood.push("fade in".into());
     }
-    if text.contains("fade out") || text.contains("fade-out") {
+    if text.contains("fade out") || text.contains("fade-out") || text.contains("淡出") {
         let seconds = seconds_after(&text, "fade out").unwrap_or(0.5);
         if let Some(clip) = last {
             plan.edits.push(Edit::FadeOut { clip, seconds });
         }
         plan.understood.push("fade out".into());
     }
-    if text.contains("fade to black") || text.contains("dissolve") || text.contains("crossfade") {
+    if text.contains("fade to black")
+        || text.contains("dissolve")
+        || text.contains("crossfade")
+        || text.contains("转场")
+        || text.contains("叠化")
+    {
         let seconds = seconds_after(&text, "dissolve").unwrap_or(0.5);
         // Every cut gets one, except the first clip which has nothing before it.
         for clip in pictures.iter().skip(1) {
@@ -128,15 +248,26 @@ pub fn plan(request: &str, project: &Project) -> Plan {
         plan.understood.push("a transition at each cut".into());
     }
 
-    // Speed: "slow motion", "speed up", "2x", "half speed".
-    if text.contains("slow") || text.contains("speed up") || text.contains("faster") || text.contains("slower") {
+    // Speed: "slow motion", "slow-mo", "speed up", "2x", "half speed".
+    if text.contains("slow")
+        || text.contains("speed up")
+        || text.contains("faster")
+        || text.contains("slower")
+        || text.contains("慢动作")
+        || text.contains("放慢")
+        || text.contains("加速")
+    {
+        let is_slow = text.contains("slow")
+            || text.contains("slower")
+            || text.contains("慢动作")
+            || text.contains("放慢");
         let speed = if let Some(factor) = factor_in(&text) {
-            if text.contains("slow") || text.contains("slower") {
+            if is_slow && factor > 1.0 {
                 1.0 / factor
             } else {
                 factor
             }
-        } else if text.contains("slow") || text.contains("slower") {
+        } else if is_slow {
             0.5
         } else {
             2.0
@@ -158,17 +289,26 @@ pub fn plan(request: &str, project: &Project) -> Plan {
         plan.understood.push(format!("{db:.1} dB"));
     }
 
-    // A title: "add a title", "title: The Coast", or the quoted words.
-    if text.contains("title") || text.contains("caption") {
+    // A title: "add a title", "title: The Coast", "add a title at 0:15", "end card", or Chinese "标题".
+    // Do NOT conflate spoken "captions"/"subtitles" with title overlays (`LocalTitle.swift` vs `LocalCaptions.swift`).
+    if text.contains("title") || text.contains("标题") || text.contains("end card") || text.contains("片尾") {
         let words_text = quoted(request)
             .or_else(|| after_colon(request))
             .unwrap_or_else(|| "Title".to_owned());
+        let title_dur = (duration * 0.4).clamp(1.0, 5.0);
+        let at = if let Some(ts) = timestamp_in(&text) {
+            ts
+        } else if text.contains("at the end") || text.contains("end card") || text.contains("outro") || text.contains("片尾") {
+            (duration - title_dur).max(0.0)
+        } else {
+            0.5
+        };
         plan.edits.push(Edit::Title {
             text: words_text.clone(),
-            at: 0.5,
-            duration: (duration * 0.4).clamp(1.0, 5.0),
+            at,
+            duration: title_dur,
         });
-        plan.understood.push(format!("a title saying “{words_text}”"));
+        plan.understood.push(format!("a title saying “{words_text}” at {at:.1}s"));
     }
 
     // Cutting: "remove the intro", "cut the first 3 seconds", "drop the last shot".
@@ -231,12 +371,175 @@ pub fn plan(request: &str, project: &Project) -> Plan {
         }
     }
 
-    // Anything with an @mention is film-language this reader does not parse.
-    for word in &words {
-        if word.starts_with('@') {
-            plan.ignored.push((*word).to_string());
+    // Color looks: "warm look", "golden hour", "noir", "teal and orange", "faded", etc.
+    let chosen_look = if text.contains("warm") || text.contains("暖色") || text.contains("胶片") {
+        Some("Warm film")
+    } else if text.contains("golden") || text.contains("日落") || text.contains("黄金") {
+        Some("Golden hour")
+    } else if text.contains("teal") || text.contains("青橙") {
+        Some("Teal and orange")
+    } else if text.contains("noir") || text.contains("mono") || text.contains("黑白") {
+        Some("Mono")
+    } else if text.contains("cool") || text.contains("night") || text.contains("冷色") {
+        Some("Cool night")
+    } else if text.contains("faded") || text.contains("vintage") || text.contains("复古") {
+        Some("Faded")
+    } else if text.contains("pastel") {
+        Some("Pastel")
+    } else if text.contains("bleach") {
+        Some("Bleach bypass")
+    } else {
+        None
+    };
+    if let Some(look) = chosen_look {
+        for clip in &pictures {
+            plan.edits.push(Edit::Grade {
+                clip: *clip,
+                look: look.to_owned(),
+            });
+        }
+        plan.understood.push(format!("apply {look} look"));
+    }
+
+    // LocalZoom (`Magic/LocalZoom.swift`): zoom in / zoom out / push in / ken burns / zoom off.
+    let zoom_req: Option<Option<crate::model::ZoomMode>> = if text.contains("zoom in and out")
+        || text.contains("in and out")
+        || text.contains("先放大再缩小")
+    {
+        Some(Some(crate::model::ZoomMode::InOut))
+    } else if text.contains("zoom out") || text.contains("pull out") || text.contains("拉远") {
+        Some(Some(crate::model::ZoomMode::ZoomOut))
+    } else if text.contains("zoom in")
+        || text.contains("push in")
+        || text.contains("ken burns")
+        || text.contains("推进")
+        || text.contains("放大动画")
+    {
+        Some(Some(crate::model::ZoomMode::ZoomIn))
+    } else if text.contains("no zoom") || text.contains("remove zoom") || text.contains("关闭缩放") {
+        Some(None)
+    } else {
+        None
+    };
+    if let Some(mode) = zoom_req {
+        let amount = if text.contains("subtle") || text.contains("轻微") {
+            1.08
+        } else if text.contains("strong") || text.contains("punch") || text.contains("大幅") {
+            1.28
+        } else {
+            1.15
+        };
+        for &clip in &pictures {
+            plan.edits.push(Edit::Zoom { clip, mode, amount });
+        }
+        plan.understood.push(match mode {
+            Some(m) => format!("zoom {m:?}"),
+            None => "remove zoom".into(),
+        });
+    }
+
+    // LocalRamp (`Magic/LocalRamp.swift`): speed ramp / smooth ramp.
+    if text.contains("speed ramp")
+        || text.contains("ramp")
+        || text.contains("变速曲线")
+        || text.contains("快慢变")
+    {
+        let clear = text.contains("remove") || text.contains("off") || text.contains("清除");
+        let slow_mid = text.contains("slow") || text.contains("慢");
+        for &clip in &pictures {
+            let ramp = if clear {
+                None
+            } else if let Some(c) = project.clip(clip) {
+                let foot = (c.duration * c.speed).max(0.4);
+                let in_from = c.source_start;
+                let out_to = c.source_start + foot;
+                let in_to = in_from + foot * 0.25;
+                let out_from = in_from + foot * 0.75;
+                Some(crate::model::SpeedRamp {
+                    in_from,
+                    in_to,
+                    out_from,
+                    out_to,
+                    start_speed: if slow_mid { 2.0 } else { 1.0 },
+                    end_speed: if slow_mid { 2.0 } else { 1.0 },
+                })
+            } else {
+                None
+            };
+            plan.edits.push(Edit::SpeedRamp { clip, ramp });
+        }
+        plan.understood.push(if clear {
+            "clear speed ramp".into()
+        } else {
+            "apply speed ramp".into()
+        });
+    }
+
+    // LocalCaptions (`Magic/LocalCaptions.swift`): add / enable / remove captions.
+    if text.contains("caption")
+        || text.contains("subtitle")
+        || text.contains("字幕")
+    {
+        let disable = text.contains("remove caption")
+            || text.contains("delete caption")
+            || text.contains("hide caption")
+            || text.contains("no caption")
+            || text.contains("删除字幕")
+            || text.contains("关闭字幕");
+        plan.edits.push(Edit::SetCaptions { enable: !disable });
+        plan.understood.push(if disable {
+            "remove captions".into()
+        } else {
+            "enable captions".into()
+        });
+    }
+
+    // LocalSpeech (`Magic/LocalSpeech.swift`): cut silence gaps >= 0.35s using cached transcripts.
+    if text.contains("remove silence")
+        || text.contains("cut silence")
+        || text.contains("cut pause")
+        || text.contains("trim silence")
+        || text.contains("去气口")
+        || text.contains("剪掉静音")
+        || text.contains("去掉停顿")
+    {
+        let mut total_gaps = 0usize;
+        for &cid in &pictures {
+            let Some(c) = project.clip(cid) else { continue };
+            let Some(asset) = c.asset_id.and_then(|aid| project.asset(aid)) else { continue };
+            let Some(tr) = crate::engine::transcribe::load_cached(std::path::Path::new(asset.url())) else {
+                continue;
+            };
+            let words: Vec<(f64, f64)> = tr
+                .words
+                .iter()
+                .filter_map(|w| {
+                    let s = c.start + (w.start - c.source_start) / c.speed.max(0.01);
+                    let e = c.start + (w.end - c.source_start) / c.speed.max(0.01);
+                    (e > c.start + 0.05 && s < c.end() - 0.05).then_some((s.max(c.start), e.min(c.end())))
+                })
+                .collect();
+            let mut gaps = Vec::new();
+            for pair in words.windows(2) {
+                let gap_start = pair[0].1 + 0.06;
+                let gap_end = pair[1].0 - 0.06;
+                if gap_end - gap_start >= 0.35 {
+                    gaps.push((gap_start, gap_end));
+                }
+            }
+            if !gaps.is_empty() {
+                total_gaps += gaps.len();
+                plan.edits.push(Edit::RemoveSilence { clip: cid, gaps });
+            }
+        }
+        if total_gaps > 0 {
+            plan.understood.push(format!("cut {total_gaps} silent pause(s)"));
+        } else {
+            plan.ignored.push("remove silence (no cached transcript pauses >= 0.35s)".into());
         }
     }
+
+    plan.ignored.extend(unresolved_mentions);
 
     plan
 }
@@ -318,9 +621,33 @@ fn quoted(text: &str) -> Option<String> {
     None
 }
 
-/// What follows a colon: `title: The Coast`.
+/// Parses a `M:SS` or `MM:SS` timestamp in the prompt (e.g. `0:15` -> 15.0s).
+fn timestamp_in(text: &str) -> Option<f64> {
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        if let Some((m, s)) = cleaned.split_once(':') {
+            if !m.is_empty() && !s.is_empty() && s.len() <= 2 {
+                if let (Ok(mins), Ok(secs)) = (m.parse::<u32>(), s.parse::<u32>()) {
+                    if secs < 60 {
+                        return Some(f64::from(mins * 60 + secs));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// What follows a colon: `title: The Coast` (ignores timestamps like `0:15`).
 fn after_colon(text: &str) -> Option<String> {
-    let (_, rest) = text.split_once(':')?;
+    let (before, rest) = text.split_once(':')?;
+    if before
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
     let trimmed = rest.trim();
     if trimmed.is_empty() {
         return None;

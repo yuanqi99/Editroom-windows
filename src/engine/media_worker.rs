@@ -66,6 +66,7 @@ pub struct MediaWorker {
     tx: Sender<Job>,
     state: Arc<Mutex<SharedState>>,
     dirty: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<cpui::Waker>>>,
 }
 
 impl Default for MediaWorker {
@@ -86,8 +87,10 @@ impl MediaWorker {
             pending_peaks: HashSet::new(),
         }));
         let dirty = Arc::new(AtomicBool::new(false));
+        let waker: Arc<Mutex<Option<cpui::Waker>>> = Arc::new(Mutex::new(None));
         let worker_state = state.clone();
         let worker_dirty = dirty.clone();
+        let worker_waker = waker.clone();
 
         std::thread::spawn(move || {
             let mut strip_cache = StripCache::new();
@@ -103,6 +106,11 @@ impl MediaWorker {
                             s.thumbs.insert(asset.id, bmp);
                         }
                         worker_dirty.store(true, Ordering::Release);
+                        if let Ok(g) = worker_waker.lock()
+                            && let Some(w) = g.as_ref()
+                        {
+                            w.wake();
+                        }
                     }
                     Job::Strip {
                         key,
@@ -117,6 +125,11 @@ impl MediaWorker {
                             s.strips.insert(key, cells);
                         }
                         worker_dirty.store(true, Ordering::Release);
+                        if let Ok(g) = worker_waker.lock()
+                            && let Some(w) = g.as_ref()
+                        {
+                            w.wake();
+                        }
                     }
                     Job::Peaks {
                         key,
@@ -130,12 +143,25 @@ impl MediaWorker {
                             s.peaks.insert(key, vals);
                         }
                         worker_dirty.store(true, Ordering::Release);
+                        if let Ok(g) = worker_waker.lock()
+                            && let Some(w) = g.as_ref()
+                        {
+                            w.wake();
+                        }
                     }
                 }
             }
         });
 
-        Self { tx, state, dirty }
+        Self { tx, state, dirty, waker }
+    }
+
+    /// Registers the GUI event-loop waker so finished filmstrips, thumbnails and waveforms
+    /// trigger an immediate repaint instead of waiting for the next pointer event.
+    pub fn set_waker(&self, waker: cpui::Waker) {
+        if let Ok(mut g) = self.waker.lock() {
+            *g = Some(waker);
+        }
     }
 
     /// Returns `true` if any background thumb, strip or waveform finished since the last check.

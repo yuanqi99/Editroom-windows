@@ -50,6 +50,21 @@ pub struct MediaItem<'a> {
     pub look: ThumbLook,
     /// Real decoded poster thumbnail, if ready.
     pub thumb: Option<Bitmap>,
+    /// Cached spoken transcript text for `"quote"` / speech search (`UI-051`).
+    pub transcript: &'a str,
+    /// Visual SceneTags (e.g. `"outdoor 户外 sky 天空 warm 暖色"`) for visual search (`EN-061`).
+    pub tags: &'a str,
+    /// Optional linked folder full path if this asset belongs to a `MediaFolder` (`A1`).
+    pub folder: Option<&'a str>,
+    /// True if the media file is missing on disk.
+    pub offline: bool,
+}
+
+pub struct FolderHeader<'a> {
+    pub path: &'a str,
+    pub name: &'a str,
+    pub count: usize,
+    pub collapsed: bool,
 }
 
 pub struct Library<'a> {
@@ -57,18 +72,41 @@ pub struct Library<'a> {
     pub lang: Lang,
     pub grid: bool,
     pub items: &'a [MediaItem<'a>],
+    pub folders: &'a [FolderHeader<'a>],
     /// A file drag is over the panel: the drop frame and its hint.
     pub drop_hover: bool,
 }
 
-/// Actions triggered by interacting with the Media library panel.
+/// Payload carried by `cpui`'s built-in drag-and-drop when dragging a media asset, Title, or
+/// Solid color generator from the Media Library onto the timeline (`UI-055`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragMedia {
+    Asset(usize),
+    Text,
+    Solid,
+}
+
+/// Actions triggered by interacting with the Media library panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryAction {
     Import,
+    ImportFolder,
+    ToggleFolder(String),
+    RefreshFolder(String),
+    RemoveFolder(String),
     AddText,
+    AddSolid,
     ToggleView,
     Select(usize),
+    ToggleSelect(usize),
+    RangeSelect(usize),
     AddToTimeline(usize),
+    MatchSequence(usize),
+    RevealInExplorer(usize),
+    ReloadAsset(usize),
+    DeleteAsset(usize),
+    RelinkAsset(usize),
+    StartDrag(usize),
 }
 
 pub fn draw(
@@ -76,10 +114,11 @@ pub fn draw(
     width: f32,
     search: &mut String,
     library: Library<'_>,
-) -> Option<LibraryAction> {
+) -> (Option<LibraryAction>, Option<(usize, f32)>) {
     let p = library.palette;
     let l = library.lang;
     let mut action = None;
+    let mut hovered_scrub: Option<(usize, f32)> = None;
     let query = search.trim().to_lowercase();
 
     ui.column()
@@ -89,22 +128,13 @@ pub fn draw(
         .gap(8)
         .bg(p.panel_c())
         .children(|ui| {
-            // Header row: MEDIA + Aa (Add Text) + Grid/List + Import.
+            // Header row 1: MEDIA title + Grid/List toggle + Import (never squeezes title vertically).
             ui.row().w_fill().items_center().gap(4).children(|ui| {
                 ui.text(l.t("媒体素材", "MEDIA"))
-                    .text_size(10.5)
+                    .text_size(11.0)
                     .font_semibold()
                     .text_color(p.text_dim_c());
                 ui.spacer();
-                if ui
-                    .button("Aa")
-                    .ghost()
-                    .small()
-                    .tooltip(l.t("添加标题字幕", "Add Title Clip"))
-                    .clicked()
-                {
-                    action = Some(LibraryAction::AddText);
-                }
                 if ui
                     .button(if library.grid { "☰" } else { "⊞" })
                     .ghost()
@@ -125,12 +155,97 @@ pub fn draw(
                 }
             });
 
-            // Real interactive search box that filters media items live.
+            // Header row 2: Quick generators (draggable Title / Solid) + Linked Folder import.
+            ui.row().w_fill().items_center().gap(4).children(|ui| {
+                let aa_resp = ui
+                    .button(l.t("Aa 标题", "Aa Title"))
+                    .ghost()
+                    .small()
+                    .tooltip(l.t("点击或拖到时间轴添加标题", "Click or drag to timeline to add Title"))
+                    .response();
+                if ui.drag_source(&aa_resp, || DragMedia::Text) {
+                    ui.drag_preview(|ui| {
+                        ui.text(l.t("Aa 标题文字 · 5.0s", "Aa Title · 5.0s"))
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(p.text_c());
+                    });
+                }
+                if aa_resp.clicked() {
+                    action = Some(LibraryAction::AddText);
+                }
+                let solid_resp = ui
+                    .button(l.t("■ 纯色", "■ Solid"))
+                    .ghost()
+                    .small()
+                    .tooltip(l.t("点击或拖到时间轴添加纯色", "Click or drag to timeline to add Solid"))
+                    .response();
+                if ui.drag_source(&solid_resp, || DragMedia::Solid) {
+                    ui.drag_preview(|ui| {
+                        ui.text(l.t("■ 纯色片段 · 5.0s", "■ Solid Color · 5.0s"))
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(p.text_c());
+                    });
+                }
+                if solid_resp.clicked() {
+                    action = Some(LibraryAction::AddSolid);
+                }
+                ui.spacer();
+                if ui
+                    .button(l.t("📁 文件夹", "📁 Folder"))
+                    .ghost()
+                    .small()
+                    .tooltip(l.t("导入媒体文件夹", "Import Media Folder"))
+                    .clicked()
+                {
+                    action = Some(LibraryAction::ImportFolder);
+                }
+            });
+
+            // Real interactive search box (supports filename, visual SceneTags & `"quoted"` speech).
             ui.text_input(search)
-                .placeholder(l.t("搜索素材…", "Search media…"))
+                .placeholder(l.t("搜索名称、场景或 \"台词\"…", "Search name, scene or \"speech\"…"))
                 .small()
                 .clearable()
                 .w_fill();
+
+            if !library.folders.is_empty() {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for folder in library.folders {
+                        let arrow = if folder.collapsed { "▸" } else { "▾" };
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            if ui
+                                .button(format!("{arrow} 📁 {} ({})", folder.name, folder.count))
+                                .ghost()
+                                .small()
+                                .w_fill()
+                                .clicked()
+                            {
+                                action = Some(LibraryAction::ToggleFolder(folder.path.to_owned()));
+                            }
+                            if ui
+                                .button("↻")
+                                .ghost()
+                                .small()
+                                .tooltip(l.t("刷新文件夹", "Rescan Folder"))
+                                .clicked()
+                            {
+                                action = Some(LibraryAction::RefreshFolder(folder.path.to_owned()));
+                            }
+                            if ui
+                                .button("×")
+                                .ghost()
+                                .small()
+                                .tooltip(l.t("移除文件夹链接", "Unlink Folder"))
+                                .clicked()
+                            {
+                                action = Some(LibraryAction::RemoveFolder(folder.path.to_owned()));
+                            }
+                        });
+                    }
+                });
+            }
 
             if library.drop_hover {
                 ui.alert(l.t("松开以导入媒体文件", "Drop media files to import"))
@@ -141,68 +256,158 @@ pub fn draw(
             let mut matched = 0usize;
             ui.scroll().w_fill().h_fill().children(|ui| {
                 ui.column().w_fill().gap(6).children(|ui| {
+                    let quote_only = query.starts_with('"') && query.len() > 1;
+                    let needle = query.trim_matches('"');
+                    let mut visible_indices: Vec<usize> = Vec::new();
                     for (idx, item) in library.items.iter().enumerate() {
-                        if !query.is_empty() && !item.name.to_lowercase().contains(&query) {
+                        if let Some(fpath) = item.folder
+                            && library.folders.iter().any(|f| f.path == fpath && f.collapsed)
+                            && needle.is_empty()
+                        {
                             continue;
                         }
-                        matched += 1;
-                        let bg = if item.selected {
-                            p.raised_c()
-                        } else {
-                            p.bg_c()
-                        };
-                        let swatch = match item.look {
-                            ThumbLook::Mountains => Color::hex(0x4A5E70),
-                            ThumbLook::Warm => Color::hex(0xA47652),
-                            ThumbLook::Portrait => Color::hex(0x364758),
-                            ThumbLook::Wave => Color::hex(0x2D524A),
-                        };
-                        let tag = if item.look == ThumbLook::Wave {
-                            "♪"
-                        } else {
-                            "▶"
-                        };
-
-                        let (_, resp) = if library.grid {
-                            ui.column()
-                                .w_fill()
-                                .p(6)
-                                .gap(4)
-                                .bg(bg)
-                                .rounded_md()
-                                .children_with_response(|ui| {
-                                    if let Some(bmp) = &item.thumb {
-                                        ui.image(bmp).w((width - 34.0).max(80.0)).h(76.0);
-                                    } else {
-                                        ui.container(
-                                            cpui::Style::row()
-                                                .w_fill()
-                                                .h(64.0)
-                                                .bg(swatch)
-                                                .items_center(),
-                                        )
-                                        .rounded_sm()
-                                        .children(|ui| {
-                                            ui.spacer();
-                                            ui.text(tag)
-                                                .text_size(16.0)
-                                                .text_color(Color::hex(0xEAEAE6));
-                                            ui.spacer();
+                        if !needle.is_empty() {
+                            let speech_hit = !item.transcript.is_empty()
+                                && item.transcript.to_lowercase().contains(needle);
+                            let tag_hit = !quote_only
+                                && !item.tags.is_empty()
+                                && item.tags.to_lowercase().contains(needle);
+                            let name_hit = !quote_only && item.name.to_lowercase().contains(needle);
+                            if !name_hit && !speech_hit && !tag_hit {
+                                continue;
+                            }
+                        }
+                        visible_indices.push(idx);
+                    }
+                    matched = visible_indices.len();
+                    let cols = if library.grid {
+                        (((width - 20.0) / 106.0).floor() as usize).clamp(2, 4)
+                    } else {
+                        1
+                    };
+                    let tile_w = ((width - 20.0 - (cols.saturating_sub(1) as f32) * 6.0) / cols as f32).max(86.0);
+                    for chunk in visible_indices.chunks(cols) {
+                        let mut render_item = |ui: &mut Ui<'_>, idx: usize, action: &mut Option<LibraryAction>| {
+                            let item = &library.items[idx];
+                            let bg = if item.selected { p.raised_c() } else { p.bg_c() };
+                            let swatch = match item.look {
+                                ThumbLook::Mountains => Color::hex(0x4A5E70),
+                                ThumbLook::Warm => Color::hex(0xA47652),
+                                ThumbLook::Portrait => Color::hex(0x364758),
+                                ThumbLook::Wave => Color::hex(0x2D524A),
+                            };
+                            let tag = if item.offline {
+                                "⚠"
+                            } else if item.look == ThumbLook::Wave {
+                                "♪"
+                            } else {
+                                "▶"
+                            };
+                            let (_, resp) = if library.grid {
+                                ui.column()
+                                    .w(tile_w)
+                                    .p(5)
+                                    .gap(4)
+                                    .bg(bg)
+                                    .rounded_md()
+                                    .children_with_response(|ui| {
+                                        let thumb_w = (tile_w - 10.0).max(64.0);
+                                        let thumb_h = (thumb_w * 9.0 / 16.0).clamp(44.0, 74.0);
+                                        if let Some(bmp) = &item.thumb {
+                                            ui.image(bmp).w(thumb_w).h(thumb_h);
+                                        } else {
+                                            ui.container(
+                                                cpui::Style::row()
+                                                    .w(thumb_w)
+                                                    .h(thumb_h)
+                                                    .bg(if item.offline { Color::hex(0x5A2A24) } else { swatch })
+                                                    .items_center(),
+                                            )
+                                            .rounded_sm()
+                                            .children(|ui| {
+                                                ui.spacer();
+                                                ui.text(tag)
+                                                    .text_size(14.0)
+                                                    .text_color(if item.offline { Color::hex(0xFFCC44) } else { Color::hex(0xEAEAE6) });
+                                                ui.spacer();
+                                            });
+                                        }
+                                        ui.row().w_fill().items_center().gap(2).children(|ui| {
+                                            ui.column().w_fill().gap(1).children(|ui| {
+                                                let display_name = if item.offline {
+                                                    format!("⚠ {}", item.name)
+                                                } else {
+                                                    item.name.to_owned()
+                                                };
+                                                ui.text(display_name)
+                                                    .text_size(10.5)
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .text_color(if item.offline { Color::hex(0xFFCC44) } else { p.text_c() });
+                                                ui.text(item.detail)
+                                                    .text_size(9.5)
+                                                    .mono()
+                                                    .truncate()
+                                                    .text_color(p.text_dim_c());
+                                            });
+                                            if ui
+                                                .button("+")
+                                                .ghost()
+                                                .small()
+                                                .tooltip(l.t("添加到时间轴", "Add to Timeline"))
+                                                .clicked()
+                                            {
+                                                *action = Some(LibraryAction::AddToTimeline(idx));
+                                            }
                                         });
-                                    }
-                                    ui.row().w_fill().items_center().gap(4).children(|ui| {
+                                    })
+                            } else {
+                                ui.row()
+                                    .w_fill()
+                                    .p(6)
+                                    .gap(8)
+                                    .bg(bg)
+                                    .rounded_md()
+                                    .items_center()
+                                    .children_with_response(|ui| {
+                                        if let Some(bmp) = &item.thumb {
+                                            ui.image(bmp).w(48.0).h(28.0);
+                                        } else {
+                                            ui.container(
+                                                cpui::Style::row()
+                                                    .w(48.0)
+                                                    .h(28.0)
+                                                    .bg(if item.offline { Color::hex(0x5A2A24) } else { swatch })
+                                                    .items_center(),
+                                            )
+                                            .rounded_sm()
+                                            .children(|ui| {
+                                                ui.spacer();
+                                                ui.text(tag)
+                                                    .text_size(11.0)
+                                                    .text_color(if item.offline { Color::hex(0xFFCC44) } else { Color::hex(0xEAEAE6) });
+                                                ui.spacer();
+                                            });
+                                        }
+
                                         ui.column().w_fill().gap(1).children(|ui| {
-                                            ui.text(item.name)
-                                                .text_size(11.5)
+                                            let display_name = if item.offline {
+                                                format!("⚠ {}", item.name)
+                                            } else {
+                                                item.name.to_owned()
+                                            };
+                                            ui.text(display_name)
+                                                .text_size(12.0)
                                                 .font_medium()
                                                 .truncate()
-                                                .text_color(p.text_c());
+                                                .text_color(if item.offline { Color::hex(0xFFCC44) } else { p.text_c() });
                                             ui.text(item.detail)
-                                                .text_size(10.0)
+                                                .text_size(10.5)
                                                 .mono()
                                                 .truncate()
                                                 .text_color(p.text_dim_c());
                                         });
+
                                         if ui
                                             .button("+")
                                             .ghost()
@@ -210,70 +415,133 @@ pub fn draw(
                                             .tooltip(l.t("添加到时间轴", "Add to Timeline"))
                                             .clicked()
                                         {
-                                            action = Some(LibraryAction::AddToTimeline(idx));
+                                            *action = Some(LibraryAction::AddToTimeline(idx));
                                         }
-                                    });
-                                })
-                        } else {
-                            ui.row()
-                                .w_fill()
-                                .p(6)
-                                .gap(8)
-                                .bg(bg)
-                                .rounded_md()
-                                .items_center()
-                                .children_with_response(|ui| {
-                                    if let Some(bmp) = &item.thumb {
-                                        ui.image(bmp).w(48.0).h(28.0);
+                                    })
+                            };
+
+                            ui.context_menu(&resp).children(|ui| {
+                                if ui
+                                    .menu_item(l.t("添加到时间轴", "Add to Timeline"))
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::AddToTimeline(idx));
+                                }
+                                if ui
+                                    .menu_item(l.t("序列匹配此素材参数", "Match Sequence to Clip"))
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::MatchSequence(idx));
+                                }
+                                if ui
+                                    .menu_item(l.t("在资源管理器中显示", "Show in Explorer"))
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::RevealInExplorer(idx));
+                                }
+                                if ui
+                                    .menu_item(l.t("重新加载元数据", "Reload from Disk"))
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::ReloadAsset(idx));
+                                }
+                                if ui
+                                    .menu_item(l.t("重新链接媒体…", "Relink Media…"))
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::RelinkAsset(idx));
+                                }
+                                ui.menu_separator();
+                                if ui
+                                    .menu_item(l.t("删除素材", "Delete Asset"))
+                                    .danger()
+                                    .clicked()
+                                {
+                                    *action = Some(LibraryAction::DeleteAsset(idx));
+                                }
+                            });
+
+                            let dragging = ui.drag_source(&resp, || DragMedia::Asset(idx));
+                            if dragging {
+                                let drag_name = item.name;
+                                let drag_detail = item.detail;
+                                let drag_thumb = &item.thumb;
+                                let multi_count = library.items.iter().filter(|it| it.selected).count();
+                                let badge = if item.selected && multi_count > 1 {
+                                    Some(if l.is_zh() {
+                                        format!("+{multi_count} 项")
                                     } else {
-                                        ui.container(
-                                            cpui::Style::row()
-                                                .w(48.0)
-                                                .h(28.0)
-                                                .bg(swatch)
-                                                .items_center(),
-                                        )
-                                        .rounded_sm()
-                                        .children(|ui| {
-                                            ui.spacer();
-                                            ui.text(tag)
-                                                .text_size(11.0)
-                                                .text_color(Color::hex(0xEAEAE6));
-                                            ui.spacer();
+                                        format!("{multi_count} items")
+                                    })
+                                } else {
+                                    None
+                                };
+                                ui.drag_preview(|ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        if let Some(bmp) = drag_thumb {
+                                            ui.image(bmp).w(44.0).h(26.0);
+                                        } else {
+                                            ui.container(
+                                                cpui::Style::row()
+                                                    .w(44.0)
+                                                    .h(26.0)
+                                                    .bg(swatch)
+                                                    .items_center(),
+                                            )
+                                            .rounded_sm()
+                                            .children(|ui| {
+                                                ui.spacer();
+                                                ui.text(tag)
+                                                    .text_size(11.0)
+                                                    .text_color(Color::hex(0xEAEAE6));
+                                                ui.spacer();
+                                            });
+                                        }
+                                        ui.column().gap(1).children(|ui| {
+                                            ui.text(drag_name)
+                                                .text_size(11.5)
+                                                .font_medium()
+                                                .text_color(p.text_c());
+                                            ui.text(badge.as_deref().unwrap_or(drag_detail))
+                                                .text_size(10.0)
+                                                .mono()
+                                                .text_color(p.text_dim_c());
                                         });
-                                    }
-
-                                    ui.column().w_fill().gap(1).children(|ui| {
-                                        ui.text(item.name)
-                                            .text_size(12.0)
-                                            .font_medium()
-                                            .truncate()
-                                            .text_color(p.text_c());
-                                        ui.text(item.detail)
-                                            .text_size(10.5)
-                                            .mono()
-                                            .truncate()
-                                            .text_color(p.text_dim_c());
                                     });
+                                });
+                            }
 
-                                    if ui
-                                        .button("+")
-                                        .ghost()
-                                        .small()
-                                        .tooltip(l.t("添加到时间轴", "Add to Timeline"))
-                                        .clicked()
-                                    {
-                                        action = Some(LibraryAction::AddToTimeline(idx));
-                                    }
-                                })
+                            if resp.hovered() && !item.offline && item.look != ThumbLook::Wave {
+                                if let Some((px, _)) = ui.pointer() {
+                                    let r = resp.rect();
+                                    let frac = ((px - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+                                    hovered_scrub = Some((idx, frac));
+                                }
+                            }
+
+                            if action.is_none() {
+                                if dragging {
+                                    *action = Some(LibraryAction::StartDrag(idx));
+                                } else if resp.double_clicked() {
+                                    *action = Some(LibraryAction::AddToTimeline(idx));
+                                } else if resp.clicked() && ui.input().shift {
+                                    *action = Some(LibraryAction::RangeSelect(idx));
+                                } else if resp.clicked() && ui.input().command {
+                                    *action = Some(LibraryAction::ToggleSelect(idx));
+                                } else if resp.clicked() {
+                                    *action = Some(LibraryAction::Select(idx));
+                                }
+                            }
                         };
 
-                        if action.is_none() {
-                            if resp.double_clicked() {
-                                action = Some(LibraryAction::AddToTimeline(idx));
-                            } else if resp.clicked() {
-                                action = Some(LibraryAction::Select(idx));
-                            }
+                        if library.grid {
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                for &idx in chunk {
+                                    render_item(ui, idx, &mut action);
+                                }
+                            });
+                        } else if let Some(&idx) = chunk.first() {
+                            render_item(ui, idx, &mut action);
                         }
                     }
                     if matched == 0 {
@@ -293,7 +561,7 @@ pub fn draw(
             });
         });
 
-    action
+    (action, hovered_scrub)
 }
 
 /// "MEDIA" in tracked-out 10-point semibold, with Aa, the layout switch and Import opposite it:

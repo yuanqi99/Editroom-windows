@@ -12,17 +12,16 @@
 //! - A clip's edge is grabbable within 6 pt of it, and a clip too narrow to hold two edges is
 //!   trimmed from whichever side the pointer is nearer.
 //! - The ruler band seeks the playhead, on the project's frame grid.
-//! - A drag holds a clip between its neighbours on its own track — it never crosses a gap it did
-//!   not come from, and it never changes tracks, because the gesture only ever writes `start`.
+//! - A clip drag keeps its starting geometry and reports the edit once on release.
 //! - A trim keeps a whole frame, `1.0 / fps`, and takes the source with it when the head moves.
 //! - A drag sticks to the clips' edges, the playhead and zero within 6 pt, measured in pixels.
 //!
 //! Times are seconds throughout, x is pixels from the left edge of the panel, and `pps` is pixels
 //! per second, the way the lanes are scaled.
 
-// The panel does not call into this yet — `app.rs` is still drawing from its own sample state — so
-// every item below is unused in the binary. The tests at the bottom use all of it.
 #![allow(dead_code)]
+
+use std::collections::{HashMap, VecDeque};
 
 use crate::model::clip::Clip;
 use crate::model::id::Uuid;
@@ -102,6 +101,48 @@ impl TimelineGeometry {
         }
         TimelineGeometry {
             lane_x,
+            pps,
+            top,
+            scroll_offset: 0.0,
+            rows,
+        }
+    }
+
+    /// The geometry with custom vertical scroll (`scroll_y`) and track row height (`row_height`,
+    /// clamped to `30..=110`), matching `RowScaleBar` (`TL-048`).
+    pub fn from_project_layout(
+        project: &Project,
+        pps: f32,
+        top: f32,
+        scroll_y: f32,
+        row_height: f32,
+    ) -> TimelineGeometry {
+        let rh = row_height.clamp(30.0, 110.0);
+        let mut rows =
+            Vec::with_capacity(project.video_tracks.len() + project.audio_tracks.len());
+        let mut y = top - scroll_y + ZONE;
+        if project.captions.is_some() {
+            y += CAPTION_ROW + GAP;
+        }
+        for track in project.video_tracks.iter().rev() {
+            rows.push(TrackRowGeometry {
+                track: track.id,
+                y,
+                height: rh,
+            });
+            y += rh + GAP;
+        }
+        y += DIVIDER;
+        for track in project.audio_tracks.iter() {
+            rows.push(TrackRowGeometry {
+                track: track.id,
+                y,
+                height: rh,
+            });
+            y += rh + GAP;
+        }
+        TimelineGeometry {
+            lane_x: HEADER_WIDTH,
             pps,
             top,
             scroll_offset: 0.0,
@@ -205,6 +246,13 @@ pub fn hit_test(project: &Project, geometry: &TimelineGeometry, pointer: (f32, f
     let at = geometry.t_at(x).max(0.0);
 
     // The clips are drawn in model order, so the last one to cover the point is on top.
+    // Clips on locked tracks cannot be picked or manipulated (`TimelineCanvas.swift:427`).
+    if project.is_locked(row.track) {
+        return Hit::Empty {
+            track: row.track,
+            at,
+        };
+    }
     let mut covering: Option<&Clip> = None;
     for clip in project.clips.iter().rev() {
         if clip.track_id == row.track && at >= clip.start && at <= clip.end() {
@@ -305,15 +353,15 @@ pub struct Gesture {
     anchor: f64,
     /// `(clip, start, duration)` as they were when the edge was grabbed.
     origin: Vec<(Uuid, f64, f64)>,
-    /// The range the moving edge may reach: the neighbours on the clip's own track, and the frame
-    /// floor for a trim.
-    bounds: (f64, f64),
-    /// Every clip's shape at press, for the marquee: `(clip, track, start, end)`.
-    snapshot: Vec<(Uuid, Uuid, f64, f64)>,
+    /// Every unlocked clip's shape at press, for the marquee: `(clip, track, start, end, link_id)`.
+    snapshot: Vec<(Uuid, Uuid, f64, f64, Option<Uuid>)>,
+    /// Selection preserved when extending a marquee with `Shift`.
+    marquee_base: Vec<Uuid>,
     /// The rows at press, for the marquee's vertical band: `(track, y, height)`.
     rows: Vec<(Uuid, f32, f32)>,
     last_move: f64,
     last_trim: Option<(Uuid, f64, f64)>,
+    dragging_clip: bool,
 }
 
 impl Gesture {
@@ -327,11 +375,12 @@ impl Gesture {
             press: (0.0, 0.0),
             anchor: 0.0,
             origin: Vec::new(),
-            bounds: (0.0, f64::INFINITY),
             snapshot: Vec::new(),
+            marquee_base: Vec::new(),
             rows: Vec::new(),
             last_move: 0.0,
             last_trim: None,
+            dragging_clip: false,
         }
     }
 
@@ -362,6 +411,10 @@ impl Gesture {
             .collect();
     }
 
+    pub fn set_scroll_offset(&mut self, offset: f64) {
+        self.scroll_offset = offset;
+    }
+
     /// The same, for a gesture that is being built in one expression.
     pub fn with_geometry(mut self, geometry: &TimelineGeometry) -> Gesture {
         self.set_geometry(geometry);
@@ -370,11 +423,30 @@ impl Gesture {
 
     /// While moving clips, returns `(origin_clips, raw_delta)` for live ghost & snap-line rendering.
     pub fn move_preview(&self) -> Option<(&[(Uuid, f64, f64)], f64)> {
-        if self.kind == GestureKind::MoveClips {
+        if self.kind == GestureKind::MoveClips && self.dragging_clip {
             Some((&self.origin, self.last_move))
         } else {
             None
         }
+    }
+
+    pub fn trim_preview(&self) -> Option<(Uuid, f64, f64)> {
+        self.last_trim
+    }
+
+    /// Live marquee selection rectangle in window coordinates (`TL-016`).
+    pub fn marquee_rect(&self, pointer: (f32, f32)) -> Option<cpui::Rect> {
+        if self.kind != GestureKind::Marquee {
+            return None;
+        }
+        let x0 = self.press.0.min(pointer.0);
+        let y0 = self.press.1.min(pointer.1);
+        let x1 = self.press.0.max(pointer.0);
+        let y1 = self.press.1.max(pointer.1);
+        if (x1 - x0) < 3.0 && (y1 - y0) < 3.0 {
+            return None;
+        }
+        Some(cpui::Rect::new(x0, y0, x1 - x0, y1 - y0))
     }
 
     /// The clips this gesture is holding, in press order.
@@ -391,6 +463,18 @@ impl Gesture {
         pointer: (f32, f32),
         pps: f32,
     ) -> GestureStep {
+        self.press_with_selection(project, hit, pointer, pps, &[], false)
+    }
+
+    pub fn press_with_selection(
+        &mut self,
+        project: &Project,
+        hit: &Hit,
+        pointer: (f32, f32),
+        pps: f32,
+        selected: &[Uuid],
+        extend: bool,
+    ) -> GestureStep {
         if pps > 1e-6 {
             self.pps = pps;
         }
@@ -400,9 +484,10 @@ impl Gesture {
         self.anchor = self.time_of(pointer.0);
         self.origin.clear();
         self.snapshot.clear();
-        self.bounds = (0.0, f64::INFINITY);
+        self.marquee_base.clear();
         self.last_move = 0.0;
         self.last_trim = None;
+        self.dragging_clip = false;
 
         let mut step = GestureStep::default();
         match *hit {
@@ -417,51 +502,68 @@ impl Gesture {
                 self.snapshot = project
                     .clips
                     .iter()
-                    .map(|clip| (clip.id, clip.track_id, clip.start, clip.end()))
+                    .filter(|clip| !project.is_locked(clip.track_id))
+                    .map(|clip| (clip.id, clip.track_id, clip.start, clip.end(), clip.link_id))
                     .collect();
-                step.select = Some(Vec::new());
+                if extend {
+                    self.marquee_base = selected.to_vec();
+                    step.select = Some(self.marquee_base.clone());
+                } else {
+                    self.marquee_base.clear();
+                    step.select = Some(Vec::new());
+                }
             }
             Hit::ClipBody { .. } | Hit::ClipHead { .. } | Hit::ClipTail { .. } => {
                 // The hit names a clip the project may already have dropped.
                 let Some(found) = hit.clip().and_then(|id| project.clip(id)) else {
                     return step;
                 };
-                let (id, start, duration) = (found.id, found.start, found.duration);
-                let (kind, bounds) = match *hit {
-                    Hit::ClipBody { .. } => (GestureKind::MoveClips, (0.0, f64::INFINITY)),
-                    Hit::ClipHead { .. } => {
-                        // The head may come as far right as one frame short of the tail, and no
-                        // further left than the clip before it.
-                        let (previous, _) =
-                            neighbours(project, found.track_id, &[id], found.end(), found.end());
-                        let floor = previous.max(0.0);
-                        let ceiling = (found.end() - self.frame_length()).max(floor);
-                        (GestureKind::TrimHead, (floor, ceiling))
-                    }
-                    _ => {
-                        // The tail may run up to the clip after it, and stops a frame from the head.
-                        let (_, next) =
-                            neighbours(project, found.track_id, &[id], found.start, found.start);
-                        let floor = found.start + self.frame_length();
-                        (GestureKind::TrimTail, (floor, next.max(floor)))
-                    }
+                if project.is_locked(found.track_id) {
+                    return step;
+                }
+                let id = found.id;
+                let group = crate::model::edit::linked_unlocked(project, &[id]);
+                if group.is_empty() {
+                    return step;
+                }
+                if extend && group.iter().any(|id| selected.contains(id)) {
+                    step.select = Some(selected.iter().copied().filter(|id| !group.contains(id)).collect());
+                    return step;
+                }
+                let mut ids = vec![id];
+                if extend || group.iter().any(|id| selected.contains(id)) {
+                    ids.extend_from_slice(selected);
+                }
+                let mut expanded = crate::model::edit::linked_unlocked(project, &ids);
+                expanded.retain(|other| *other != id);
+                expanded.insert(0, id);
+                self.kind = match *hit {
+                    Hit::ClipBody { .. } => GestureKind::MoveClips,
+                    Hit::ClipHead { .. } => GestureKind::TrimHead,
+                    _ => GestureKind::TrimTail,
                 };
-                self.kind = kind;
-                self.bounds = bounds;
-                self.origin = vec![(id, start, duration)];
-                step.select = Some(vec![id]);
+                self.origin = expanded.iter().filter_map(|id| project.clip(*id))
+                    .map(|clip| (clip.id, clip.start, clip.duration)).collect();
+                step.select = Some(expanded);
             }
         }
         step
     }
 
-    /// Drag: this frame's movement. Moving and trimming report the new shape so the caller can show
-    /// it while dragging; the playhead is moved outright, the way the ruler works.
+    /// Drag the playhead or selection immediately. A clip's edit remains pending until release.
     pub fn drag(&mut self, pointer: (f32, f32), pps: f32) -> GestureStep {
         if pps > 1e-6 {
             self.pps = pps;
         }
         let mut step = GestureStep::default();
+        if matches!(self.kind, GestureKind::MoveClips | GestureKind::TrimHead | GestureKind::TrimTail)
+            && !self.dragging_clip
+        {
+            if (pointer.0 - self.press.0).hypot(pointer.1 - self.press.1) <= 3.0 {
+                return step;
+            }
+            self.dragging_clip = true;
+        }
         let delta = self.time_of(pointer.0) - self.anchor;
         match self.kind {
             GestureKind::None => {}
@@ -471,27 +573,20 @@ impl Gesture {
             }
             GestureKind::MoveClips => {
                 self.last_move = delta;
-                step.move_by = Some((self.ids(), delta));
             }
             GestureKind::TrimHead => {
                 if let Some(&(id, start, duration)) = self.origin.first() {
                     let end = start + duration;
-                    let floor = self.bounds.0;
-                    let ceiling = self.bounds.1.max(floor);
-                    let new_start = self.on_frame(start + delta).clamp(floor, ceiling);
+                    let new_start = self.on_frame(start + delta);
                     let trim = (id, new_start, end - new_start);
-                    self.last_trim = Some(trim);
-                    step.trim = Some(trim);
+                    self.last_trim = (new_start != start).then_some(trim);
                 }
             }
             GestureKind::TrimTail => {
                 if let Some(&(id, start, duration)) = self.origin.first() {
-                    let floor = self.bounds.0.max(start);
-                    let ceiling = self.bounds.1.max(floor);
-                    let end = self.on_frame(start + duration + delta).clamp(floor, ceiling);
+                    let end = self.on_frame(start + duration + delta);
                     let trim = (id, start, end - start);
-                    self.last_trim = Some(trim);
-                    step.trim = Some(trim);
+                    self.last_trim = (end != start + duration).then_some(trim);
                 }
             }
             GestureKind::Marquee => {
@@ -506,7 +601,7 @@ impl Gesture {
     pub fn release(&mut self) -> GestureStep {
         let mut step = GestureStep::default();
         match self.kind {
-            GestureKind::MoveClips if self.last_move != 0.0 => {
+            GestureKind::MoveClips if self.dragging_clip => {
                 step.move_by = Some((self.ids(), self.last_move));
             }
             GestureKind::TrimHead | GestureKind::TrimTail => {
@@ -514,12 +609,18 @@ impl Gesture {
             }
             _ => {}
         }
+        self.cancel();
+        step
+    }
+
+    pub fn cancel(&mut self) {
         self.kind = GestureKind::None;
         self.origin.clear();
         self.snapshot.clear();
+        self.marquee_base.clear();
         self.last_move = 0.0;
         self.last_trim = None;
-        step
+        self.dragging_clip = false;
     }
 
     /// Seconds at `x`, from the lane's origin, accounting for horizontal scroll.
@@ -535,20 +636,16 @@ impl Gesture {
         (t * self.fps).round() / self.fps
     }
 
-    /// The shortest clip a trim may leave: one frame.
-    fn frame_length(&self) -> f64 {
-        1.0 / self.fps
-    }
-
-    /// The clips the rubber band covers, from the press point to `pointer`. A clip is taken when
-    /// its span overlaps the band across and its row overlaps it down.
+    /// The clips the rubber band covers, from the press point to `pointer`, preserving
+    /// `Shift+marquee` base selection and expanding unlocked linked partners.
     fn marquee(&self, pointer: (f32, f32)) -> Vec<Uuid> {
         let (press_x, press_y) = self.press;
         let (x, y) = pointer;
         let (left, right) = (press_x.min(x), press_x.max(x));
         let (top, bottom) = (press_y.min(y), press_y.max(y));
-        let mut taken = Vec::new();
-        for &(id, track, start, end) in &self.snapshot {
+        let mut taken = self.marquee_base.clone();
+        let mut links: Vec<Uuid> = Vec::new();
+        for &(id, track, start, end, link_id) in &self.snapshot {
             let (from, to) = (self.x_of(start), self.x_of(end));
             if to < left || from > right {
                 continue;
@@ -558,7 +655,19 @@ impl Gesture {
                     continue;
                 }
             }
-            taken.push(id);
+            if !taken.contains(&id) {
+                taken.push(id);
+            }
+            if let Some(link) = link_id && !links.contains(&link) {
+                links.push(link);
+            }
+        }
+        if !links.is_empty() {
+            for &(id, _, _, _, link_id) in &self.snapshot {
+                if link_id.is_some_and(|l| links.contains(&l)) && !taken.contains(&id) {
+                    taken.push(id);
+                }
+            }
         }
         taken
     }
@@ -589,10 +698,19 @@ pub fn snap_time(t: f64, points: &[f64], pps: f32) -> f64 {
 /// The points a drag sticks to: the edges of every clip but the ones being dragged, the playhead,
 /// and the start of the sequence.
 pub fn snap_points(project: &Project, playhead: f64, moving: &[Uuid]) -> Vec<f64> {
-    let mut points: Vec<f64> = Vec::with_capacity(project.clips.len() * 2 + 2);
+    let mut points: Vec<f64> = Vec::with_capacity(project.clips.len() * 2 + 8);
     points.push(0.0);
     if playhead.is_finite() {
         points.push(playhead);
+    }
+    for marker in project.marker_list() {
+        points.push(marker.time);
+    }
+    if let Some(t) = project.in_point {
+        points.push(t);
+    }
+    if let Some(t) = project.out_point {
+        points.push(t);
     }
     for clip in &project.clips {
         if moving.contains(&clip.id) {
@@ -866,6 +984,278 @@ fn neighbours(
         }
     }
     (previous, next)
+}
+
+pub struct TimelineTrim {
+    pub ids: Vec<Uuid>,
+    pub head: f64,
+    pub tail: f64,
+    pub carried: HashMap<Uuid, f64>,
+    /// Clips on any track that prevented a sticky trim from going any further (drawn coral-red).
+    pub blockers: Vec<Uuid>,
+}
+
+impl TimelineTrim {
+    pub fn apply(&self, project: &mut Project) {
+        crate::model::edit::trim_deltas(project, &self.ids, self.head, self.tail);
+        for (id, start) in &self.carried {
+            if let Some(clip) = project.clip_mut(*id) {
+                clip.start = *start;
+            }
+        }
+    }
+}
+
+/// Computes the same edit for the drag preview and mouse release.
+/// Supports sticky tail AND sticky head trim with binary-search clamping & red blocker feedback
+/// (`TimelineCanvas.swift:sticky` / `TimelineEdit.swift`).
+pub fn timeline_trim(
+    project: &Project,
+    selection: &[Uuid],
+    proposed: (Uuid, f64, f64),
+    points: &[f64],
+    pps: f32,
+    sticky: bool,
+) -> Option<TimelineTrim> {
+    use crate::model::edit::{linked_unlocked, trim_offsets};
+
+    let (id, start, duration) = proposed;
+    let primary = project.clip(id)?;
+    let ids = if selection.contains(&id) { selection } else { std::slice::from_ref(&id) };
+    let ids = linked_unlocked(project, ids);
+    let head_trim = (start - primary.start).abs() > 1e-7;
+    let raw_head = if head_trim { snap_time(start, points, pps) - primary.start } else { 0.0 };
+    let raw_tail = if head_trim { 0.0 } else { snap_time(start + duration, points, pps) - primary.end() };
+    let (mut head, mut tail) = trim_offsets(project, &ids, raw_head, raw_tail);
+    let mut blockers = Vec::new();
+    for clip in ids.iter().filter_map(|id| project.clip(*id)) {
+        let (previous, next) = neighbours(project, clip.track_id, &ids, clip.start, clip.end());
+        if !sticky {
+            let min_head = previous - clip.start;
+            if head < min_head - 1e-7 {
+                head = min_head;
+                if let Some(prev_clip) = project.clips.iter().find(|c| {
+                    c.track_id == clip.track_id && !ids.contains(&c.id) && (c.end() - previous).abs() < 1e-5
+                }) {
+                    if !blockers.contains(&prev_clip.id) {
+                        blockers.push(prev_clip.id);
+                    }
+                }
+            }
+            let max_tail = next - clip.end();
+            if tail > max_tail + 1e-7 {
+                tail = max_tail;
+                if let Some(next_clip) = project.clips.iter().find(|c| {
+                    c.track_id == clip.track_id && !ids.contains(&c.id) && (c.start - next).abs() < 1e-5
+                }) {
+                    if !blockers.contains(&next_clip.id) {
+                        blockers.push(next_clip.id);
+                    }
+                }
+            }
+        }
+    }
+    if head.abs() <= 1e-7 && tail.abs() <= 1e-7 {
+        return (!blockers.is_empty()).then_some(TimelineTrim {
+            ids,
+            head: 0.0,
+            tail: 0.0,
+            carried: HashMap::new(),
+            blockers,
+        });
+    }
+    if sticky && tail.abs() > 1e-7 {
+        match sticky_followers_tail(project, &ids, tail) {
+            Ok(carried) => {
+                return Some(TimelineTrim { ids, head, tail, carried, blockers });
+            }
+            Err(hit_blockers) => {
+                blockers = hit_blockers;
+                // Binary-search the largest valid sticky delta along 0..tail.
+                let mut lo = 0.0_f64;
+                let mut hi = tail;
+                let mut best_tail = 0.0_f64;
+                let mut best_carried = HashMap::new();
+                for _ in 0..10 {
+                    let mid = (lo + hi) * 0.5;
+                    if let Ok(c) = sticky_followers_tail(project, &ids, mid) {
+                        best_tail = mid;
+                        best_carried = c;
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return Some(TimelineTrim {
+                    ids,
+                    head: 0.0,
+                    tail: best_tail,
+                    carried: best_carried,
+                    blockers,
+                });
+            }
+        }
+    }
+    if sticky && head.abs() > 1e-7 {
+        match sticky_followers_head(project, &ids, head) {
+            Ok(carried) => {
+                return Some(TimelineTrim { ids, head, tail, carried, blockers });
+            }
+            Err(hit_blockers) => {
+                blockers = hit_blockers;
+                let mut lo = 0.0_f64;
+                let mut hi = head;
+                let mut best_head = 0.0_f64;
+                let mut best_carried = HashMap::new();
+                for _ in 0..10 {
+                    let mid = (lo + hi) * 0.5;
+                    if let Ok(c) = sticky_followers_head(project, &ids, mid) {
+                        best_head = mid;
+                        best_carried = c;
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return Some(TimelineTrim {
+                    ids,
+                    head: best_head,
+                    tail: 0.0,
+                    carried: best_carried,
+                    blockers,
+                });
+            }
+        }
+    }
+    Some(TimelineTrim {
+        ids,
+        head,
+        tail,
+        carried: HashMap::new(),
+        blockers,
+    })
+}
+
+fn sticky_followers_tail(
+    project: &Project,
+    edited: &[Uuid],
+    delta: f64,
+) -> Result<HashMap<Uuid, f64>, Vec<Uuid>> {
+    let touch = 0.5 / project.fps.max(1.0);
+    let mut carried = HashMap::new();
+    let mut queue: VecDeque<_> = edited.iter().filter_map(|id| project.clip(*id))
+        .map(|clip| (clip.track_id, clip.end(), clip.end() + delta)).collect();
+    let mut remaining = project.clips.len().saturating_mul(2);
+    while let Some((track, old_end, new_end)) = queue.pop_front() {
+        let Some(next) = project.clips.iter().filter(|clip| clip.track_id == track && clip.start >= old_end - touch)
+            .min_by(|a, b| a.start.total_cmp(&b.start)) else { continue };
+        if edited.contains(&next.id) || ((next.start - old_end).abs() > touch && new_end <= next.start) {
+            continue;
+        }
+        if project.is_locked(next.track_id) {
+            return Err(vec![next.id]);
+        }
+        let shift = new_end - next.start;
+        for id in crate::model::edit::linked_unlocked(project, &[next.id]) {
+            let Some(clip) = project.clip(id) else { return Err(vec![next.id]); };
+            let start = clip.start + shift;
+            if edited.contains(&id) || carried.get(&id).is_some_and(|&existing| existing >= start - 1e-7) {
+                continue;
+            }
+            remaining = match remaining.checked_sub(1) {
+                Some(r) => r,
+                None => return Err(vec![id]),
+            };
+            carried.insert(id, start);
+            queue.push_back((clip.track_id, clip.end(), start + clip.duration));
+        }
+    }
+    validate_sticky_layout(project, edited, 0.0, delta, &carried).map(|()| carried)
+}
+
+fn sticky_followers_head(
+    project: &Project,
+    edited: &[Uuid],
+    head_delta: f64,
+) -> Result<HashMap<Uuid, f64>, Vec<Uuid>> {
+    let touch = 0.5 / project.fps.max(1.0);
+    let mut carried = HashMap::new();
+    let mut queue: VecDeque<_> = edited.iter().filter_map(|id| project.clip(*id))
+        .map(|clip| (clip.track_id, clip.start, clip.start + head_delta)).collect();
+    let mut remaining = project.clips.len().saturating_mul(2);
+    while let Some((track, old_start, new_start)) = queue.pop_front() {
+        let Some(prev) = project.clips.iter().filter(|clip| clip.track_id == track && clip.end() <= old_start + touch)
+            .max_by(|a, b| a.end().total_cmp(&b.end())) else { continue };
+        if edited.contains(&prev.id) || ((old_start - prev.end()).abs() > touch && new_start >= prev.end()) {
+            continue;
+        }
+        if project.is_locked(prev.track_id) {
+            return Err(vec![prev.id]);
+        }
+        let shift = new_start - prev.end();
+        for id in crate::model::edit::linked_unlocked(project, &[prev.id]) {
+            let Some(clip) = project.clip(id) else { return Err(vec![prev.id]); };
+            let start = clip.start + shift;
+            if edited.contains(&id) || carried.get(&id).is_some_and(|&existing| existing <= start + 1e-7) {
+                continue;
+            }
+            remaining = match remaining.checked_sub(1) {
+                Some(r) => r,
+                None => return Err(vec![id]),
+            };
+            carried.insert(id, start);
+            queue.push_back((clip.track_id, clip.start, start));
+        }
+    }
+    validate_sticky_layout(project, edited, head_delta, 0.0, &carried).map(|()| carried)
+}
+
+fn validate_sticky_layout(
+    project: &Project,
+    edited: &[Uuid],
+    head_delta: f64,
+    tail_delta: f64,
+    carried: &HashMap<Uuid, f64>,
+) -> Result<(), Vec<Uuid>> {
+    let mut tracks: HashMap<Uuid, Vec<(Uuid, f64, f64, bool)>> = HashMap::new();
+    let mut blockers = Vec::new();
+    for clip in &project.clips {
+        let is_edited = edited.contains(&clip.id);
+        let start = if is_edited {
+            clip.start + head_delta
+        } else {
+            carried.get(&clip.id).copied().unwrap_or(clip.start)
+        };
+        let changed = is_edited || carried.contains_key(&clip.id);
+        if changed && start < -1e-7 {
+            blockers.push(clip.id);
+        }
+        let dur = if is_edited {
+            clip.duration + tail_delta - head_delta
+        } else {
+            clip.duration
+        };
+        tracks.entry(clip.track_id).or_default().push((clip.id, start, start + dur, changed));
+    }
+    if !blockers.is_empty() {
+        return Err(blockers);
+    }
+    for clips in tracks.values_mut() {
+        clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in clips.windows(2) {
+            if (pair[0].3 || pair[1].3) && pair[0].2 > pair[1].1 + 1e-6 {
+                let blocker = if !pair[1].3 { pair[1].0 } else if !pair[0].3 { pair[0].0 } else { pair[1].0 };
+                if !blockers.contains(&blocker) {
+                    blockers.push(blocker);
+                }
+            }
+        }
+    }
+    if blockers.is_empty() {
+        Ok(())
+    } else {
+        Err(blockers)
+    }
 }
 
 #[cfg(test)]

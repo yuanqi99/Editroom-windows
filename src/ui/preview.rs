@@ -24,16 +24,24 @@ const STEP_X: f32 = 52.0;
 const END_X: f32 = 95.0;
 const GLYPH: f32 = 15.0;
 
+#[derive(Clone, Copy)]
 pub struct Preview<'a> {
     pub palette: Palette,
+    pub lang: crate::i18n::Lang,
     /// The timecode at the playhead, "00:00:12:06".
     pub timecode: &'a str,
     /// The sequence's length, "00:01:24:15".
     pub duration: &'a str,
     pub playing: bool,
+    /// Current shuttle rate (1.0 normal; e.g. -2.0, -4.0, 2.0, 4.0 during JKL shuttle).
+    pub rate: f64,
     pub looped: bool,
     /// "Fit", "Fill", …
     pub fit: &'a str,
+    /// Active sequence aspect ratio label, e.g. "16:9", "9:16", "3:4", "1:1".
+    pub aspect: &'a str,
+    /// Active sequence dimensions `(width, height)` for highlighting the active preset.
+    pub dims: (i64, i64),
     /// Live stereo output meter levels (0.0…1.0).
     pub meters: (f32, f32),
     /// Draw the stand-in picture (a ridge line at dusk) rather than the empty-stage prompt. There
@@ -68,7 +76,7 @@ pub fn draw(ui: &mut Ui<'_>, preview: Preview<'_>) {
 }
 
 /// Actions triggered by clicking the viewer's transport controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TransportAction {
     ToStart,
     StepBack,
@@ -77,58 +85,182 @@ pub enum TransportAction {
     ToEnd,
     ToggleLoop,
     ToggleFit,
+    /// Explicit viewer magnification: `0.0` = Fit, `-1.0` = Fill, `0.5` = 50%, `1.0` = 100%, `2.0` = 200%.
+    SetZoom(f32),
+    /// User committed an edited timecode in seconds.
+    SeekTime(f64),
+    SetAspect(i64, i64),
     ToggleFullScreen,
 }
 
 /// Just the transport bar. Used when the picture above it is drawn by `ui::screen` into a
 /// `custom_area`, which is how a decoded frame reaches the window.
-pub fn transport(ui: &mut Ui<'_>, preview: Preview<'_>) -> Option<TransportAction> {
+pub fn transport(
+    ui: &mut Ui<'_>,
+    preview: Preview<'_>,
+    fps: f64,
+    tc_editing: &mut bool,
+    tc_draft: &mut String,
+) -> (Option<TransportAction>, bool) {
     let p = preview.palette;
-    let response = ui
-        .canvas(Sizing::FILL, TRANSPORT_HEIGHT)
-        .paint(move |mut painter| {
-            let (w, h) = painter.size();
-            painter.rect(Rect::new(0.0, 0.0, w, h), p.bg_c());
-            draw_transport(&mut painter, w, h, p, &preview);
+    let l = preview.lang;
+    let cur_dims = preview.dims;
+    let mut action = None;
+    let mut menu_open = false;
+
+    ui.row()
+        .w_fill()
+        .h(TRANSPORT_HEIGHT)
+        .bg(p.bg_c())
+        .items_center()
+        .gap(0)
+        .children(|ui| {
+            // Optional inline editable Timecode box (`PreviewView.swift:485`, click timecode to type).
+            if *tc_editing {
+                ui.row()
+                    .pl(14)
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
+                        let resp = ui
+                            .text_input(tc_draft)
+                            .placeholder("00:00:00:00")
+                            .small()
+                            .w(122.0)
+                            .response();
+                        if ui.key_pressed(cpui::Key::Enter) || ui.button("↵").primary().small().clicked() {
+                            if let Some(secs) = crate::engine::clock::parse_timecode(tc_draft, fps) {
+                                action = Some(TransportAction::SeekTime(secs));
+                            }
+                            *tc_editing = false;
+                        } else if ui.key_pressed(cpui::Key::Escape) {
+                            *tc_editing = false;
+                        } else if !resp.focused() && ui.input().pressed && !resp.hovered() {
+                            if let Some(secs) = crate::engine::clock::parse_timecode(tc_draft, fps) {
+                                action = Some(TransportAction::SeekTime(secs));
+                            }
+                            *tc_editing = false;
+                        }
+                    });
+            }
+
+            let tc_hidden = *tc_editing;
+            let response = ui
+                .canvas(Sizing::FILL, TRANSPORT_HEIGHT)
+                .paint(move |mut painter| {
+                    let (w, h) = painter.size();
+                    painter.rect(Rect::new(0.0, 0.0, w, h), p.bg_c());
+                    draw_transport_core(&mut painter, w, h, p, &preview, tc_hidden);
+                });
+
+            if response.clicked() {
+                let rect = response.rect();
+                if let Some((px, py)) = ui.pointer() {
+                    let lx = px - rect.x;
+                    let ly = py - rect.y;
+                    let cy = rect.h * 0.5;
+                    let mid = rect.w * 0.5;
+
+                    if !*tc_editing && lx >= 12.0 && lx <= 186.0 && (ly - cy).abs() <= 18.0 {
+                        *tc_editing = true;
+                        *tc_draft = preview.timecode.to_owned();
+                    } else if (lx - mid).hypot(ly - cy) <= PLAY_RING + 2.0 {
+                        action = Some(TransportAction::PlayPause);
+                    } else if (ly - cy).abs() <= 18.0 {
+                        if (lx - (mid - END_X)).abs() <= 16.0 {
+                            action = Some(TransportAction::ToStart);
+                        } else if (lx - (mid - STEP_X)).abs() <= 16.0 {
+                            action = Some(TransportAction::StepBack);
+                        } else if (lx - (mid + STEP_X)).abs() <= 16.0 {
+                            action = Some(TransportAction::StepForward);
+                        } else if (lx - (mid + END_X)).abs() <= 16.0 {
+                            action = Some(TransportAction::ToEnd);
+                        } else if (lx - (rect.w - 42.0)).abs() <= 16.0 {
+                            action = Some(TransportAction::ToggleLoop);
+                        }
+                    }
+                }
+            }
+
+            // Right-side interactive controls: Aspect Ratio menu (16:9 / 9:16 / 3:4 / 4:3 / 4:5 / 1:1),
+            // Viewer Zoom menu (Fit / Fill / 50% / 100% / 200%), and Fullscreen button.
+            ui.row()
+                .pr(14)
+                .gap(6)
+                .items_center()
+                .children(|ui| {
+                    let aspect_btn = ui
+                        .button(format!("{} ▾", preview.aspect))
+                        .outline()
+                        .small()
+                        .tooltip(l.t("切换视频画幅比例 (16:9 / 9:16 / 3:4…)", "Change canvas aspect ratio"))
+                        .response();
+                    if ui.dropdown_menu(&aspect_btn)
+                        .side(cpui::Side::Top)
+                        .align(cpui::Align::End)
+                        .children(|ui| {
+                            let presets: [(&str, &str, i64, i64); 8] = [
+                                ("16:9 横屏 (1920×1080)", "16:9 Landscape (1920×1080)", 1920, 1080),
+                                ("9:16 竖屏抖音 (1080×1920)", "9:16 Vertical (1080×1920)", 1080, 1920),
+                                ("3:4 小红书竖屏 (1080×1440)", "3:4 Portrait (1080×1440)", 1080, 1440),
+                                ("4:3 经典横屏 (1440×1080)", "4:3 Classic (1440×1080)", 1440, 1080),
+                                ("4:5 信息流竖屏 (1080×1350)", "4:5 Feed (1080×1350)", 1080, 1350),
+                                ("1:1 正方形 (1080×1080)", "1:1 Square (1080×1080)", 1080, 1080),
+                                ("4K 16:9 (3840×2160)", "4K 16:9 (3840×2160)", 3840, 2160),
+                                ("4K 9:16 (2160×3840)", "4K 9:16 (2160×3840)", 2160, 3840),
+                            ];
+                            for (zh, en, w, h) in presets {
+                                let mark = if cur_dims == (w, h) { "✓ " } else { "   " };
+                                let label = format!("{mark}{}", l.t(zh, en));
+                                if ui.menu_item(&label).clicked() {
+                                    action = Some(TransportAction::SetAspect(w, h));
+                                }
+                            }
+                        }).is_some()
+                    {
+                        menu_open = true;
+                    }
+
+                    let zoom_btn = ui
+                        .button(format!("{} ▾", preview.fit))
+                        .outline()
+                        .small()
+                        .tooltip(l.t("预览缩放比例 (适应 / 填充 / 50% / 100% / 200%)", "Viewer zoom (Fit / Fill / 50% / 100% / 200%)"))
+                        .response();
+                    if ui.dropdown_menu(&zoom_btn)
+                        .side(cpui::Side::Top)
+                        .align(cpui::Align::End)
+                        .children(|ui| {
+                            let choices: [(&str, &str, f32); 5] = [
+                                ("适应 (Fit)", "Fit", 0.0),
+                                ("填充 (Fill)", "Fill", -1.0),
+                                ("50%", "50%", 0.5),
+                                ("100%", "100%", 1.0),
+                                ("200%", "200%", 2.0),
+                            ];
+                            for (zh, en, z) in choices {
+                                if ui.menu_item(l.t(zh, en)).clicked() {
+                                    action = Some(TransportAction::SetZoom(z));
+                                }
+                            }
+                        }).is_some()
+                    {
+                        menu_open = true;
+                    }
+
+                    if ui
+                        .button("⛶")
+                        .ghost()
+                        .small()
+                        .tooltip(l.t("全屏预览 (F)", "Fullscreen preview (F)"))
+                        .clicked()
+                    {
+                        action = Some(TransportAction::ToggleFullScreen);
+                    }
+                });
         });
 
-    if response.clicked() {
-        let rect = response.rect();
-        if let Some((px, py)) = ui.pointer() {
-            let lx = px - rect.x;
-            let ly = py - rect.y;
-            let cy = rect.h * 0.5;
-            let mid = rect.w * 0.5;
-
-            if (lx - mid).hypot(ly - cy) <= PLAY_RING + 2.0 {
-                return Some(TransportAction::PlayPause);
-            }
-            if (ly - cy).abs() <= 18.0 {
-                if (lx - (mid - END_X)).abs() <= 16.0 {
-                    return Some(TransportAction::ToStart);
-                }
-                if (lx - (mid - STEP_X)).abs() <= 16.0 {
-                    return Some(TransportAction::StepBack);
-                }
-                if (lx - (mid + STEP_X)).abs() <= 16.0 {
-                    return Some(TransportAction::StepForward);
-                }
-                if (lx - (mid + END_X)).abs() <= 16.0 {
-                    return Some(TransportAction::ToEnd);
-                }
-                if (lx - (rect.w - 147.0)).abs() <= 16.0 {
-                    return Some(TransportAction::ToggleLoop);
-                }
-                if (lx - (rect.w - 36.0)).abs() <= 16.0 {
-                    return Some(TransportAction::ToggleFullScreen);
-                }
-                if lx >= rect.w - 110.0 && lx <= rect.w - 56.0 {
-                    return Some(TransportAction::ToggleFit);
-                }
-            }
-        }
-    }
-    None
+    (action, menu_open)
 }
 
 /// The largest 16:9 picture inside `stage`, less `margin` on every side, centred.
@@ -403,6 +535,93 @@ fn dashed_rounded(
 
 // MARK: - Transport
 
+/// Core transport canvas (timecode, 5 playback buttons, loop icon, stereo output meters) paired
+/// with the native interactive right-side Aspect Ratio / Fit / Fullscreen buttons.
+fn draw_transport_core(
+    painter: &mut Painter<'_>,
+    w: f32,
+    h: f32,
+    p: Palette,
+    preview: &Preview<'_>,
+    tc_hidden: bool,
+) {
+    let cy = h - TRANSPORT_HEIGHT * 0.5;
+
+    let tc_font = mono_font(20.0);
+    let baseline = cy + 7.0;
+    if !tc_hidden {
+        put(painter, tc_font, 20.0, 20.0, baseline, preview.timecode, p.text_c());
+        let tc_w = painter.measure(tc_font, preview.timecode);
+        let dur_font = mono_font(13.0);
+        put(
+            painter,
+            dur_font,
+            13.0,
+            20.0 + tc_w + 8.0,
+            baseline,
+            format_args!("/ {}", preview.duration),
+            p.text_dim_c(),
+        );
+    }
+
+    let mid = w * 0.5;
+    for (dx, icon) in [
+        (-END_X, LineIcon::ToStart),
+        (-STEP_X, LineIcon::StepBack),
+        (STEP_X, LineIcon::StepForward),
+        (END_X, LineIcon::ToEnd),
+    ] {
+        icons::draw(
+            painter,
+            icon,
+            Rect::new(mid + dx - GLYPH * 0.5, cy - GLYPH * 0.5, GLYPH, GLYPH),
+            p.text_dim_c(),
+        );
+    }
+    disc(painter, (mid, cy), PLAY_RING, p.transport_c());
+    disc(painter, (mid, cy), PLAY_R, p.text_c());
+    let glyph = if preview.playing {
+        LineIcon::Pause
+    } else {
+        LineIcon::Play
+    };
+    let off = if preview.playing { 0.0 } else { 1.5 };
+    icons::draw(
+        painter,
+        glyph,
+        Rect::new(mid - 11.0 + off, cy - 12.0, 24.0, 24.0),
+        p.on_text_c(),
+    );
+    // JKL shuttle rate badge when playing at non-1x speed (e.g. -4×, -2×, -1×, 2×, 4×).
+    if preview.playing && (preview.rate - 1.0).abs() > 0.05 {
+        let rate_str = format!("{:.0}×", preview.rate);
+        let rfont = mono_font(10.5);
+        let rw = painter.measure(rfont, &rate_str) + 12.0;
+        let rx = mid + END_X + 20.0;
+        let pill = Rect::new(rx, cy - 10.0, rw, 20.0);
+        painter.rounded(pill, 6.0, p.accent_c().alpha(0.22));
+        round_outline(painter, pill, 6.0, 1.0, p.accent_c().alpha(0.75));
+        put(painter, rfont, 10.5, rx + 6.0, cy + 4.0, &rate_str, p.accent_c());
+    }
+
+    // Loop icon + stereo output meters on the right edge of the canvas.
+    icons::draw(
+        painter,
+        LineIcon::Repeat,
+        Rect::new(w - 42.0 - GLYPH * 0.5, cy - GLYPH * 0.5, GLYPH, GLYPH),
+        if preview.looped {
+            p.accent_c()
+        } else {
+            p.text_dim_c()
+        },
+    );
+    for (col, level) in [preview.meters.0, preview.meters.1].into_iter().enumerate() {
+        let mx = w - 20.0 + col as f32 * 6.0;
+        let lit = (level.clamp(0.0, 1.0) * 8.0).round() as i32;
+        draw_meter(painter, mx, cy - 12.0, 4.0, 24.0, lit, p);
+    }
+}
+
 fn draw_transport(painter: &mut Painter<'_>, w: f32, h: f32, p: Palette, preview: &Preview<'_>) {
     let cy = h - TRANSPORT_HEIGHT * 0.5;
 
@@ -452,6 +671,17 @@ fn draw_transport(painter: &mut Painter<'_>, w: f32, h: f32, p: Palette, preview
         Rect::new(mid - 11.0 + off, cy - 12.0, 24.0, 24.0),
         p.on_text_c(),
     );
+    // JKL shuttle rate badge when playing at non-1x speed (e.g. -4×, -2×, -1×, 2×, 4×).
+    if preview.playing && (preview.rate - 1.0).abs() > 0.05 {
+        let rate_str = format!("{:.0}×", preview.rate);
+        let rfont = mono_font(10.5);
+        let rw = painter.measure(rfont, &rate_str) + 12.0;
+        let rx = mid + END_X + 20.0;
+        let pill = Rect::new(rx, cy - 10.0, rw, 20.0);
+        painter.rounded(pill, 6.0, p.accent_c().alpha(0.22));
+        round_outline(painter, pill, 6.0, 1.0, p.accent_c().alpha(0.75));
+        put(painter, rfont, 10.5, rx + 6.0, cy + 4.0, &rate_str, p.accent_c());
+    }
 
     // The right-hand group, laid out from the edge inwards as the mock measures it.
     icons::draw(

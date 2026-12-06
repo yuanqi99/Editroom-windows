@@ -38,6 +38,7 @@
 use std::path::Path;
 
 use crate::engine::transcribe::Word;
+use crate::model::project::CaptionFix;
 
 /// Longest caption, in characters, and longest time on screen (`Captions.swift:157-158`).
 pub const MAX_CHARS: usize = 26;
@@ -77,6 +78,8 @@ pub struct CaptionStyleLike {
     pub highlight_colour: [u8; 3],
     /// A dark edge around the letters, so they read over anything (`outline`, `:22`).
     pub outline: bool,
+    /// Outline colour (`outlineColor`, default black).
+    pub outline_colour: [u8; 3],
 }
 
 impl Default for CaptionStyleLike {
@@ -89,6 +92,7 @@ impl Default for CaptionStyleLike {
             text: "#FFFFFF".to_owned(),
             highlight_colour: [255, 214, 64],
             outline: true,
+            outline_colour: [0, 0, 0],
         }
     }
 }
@@ -119,10 +123,13 @@ pub fn to_ass_at_speed(
     scale: f64,
     style: &CaptionStyleLike,
 ) -> String {
-    let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    let blocks = blocks_with_fixes(words, &[], clip_start, clip_end, source_start, speed);
+    ass_for_blocks(&blocks, scale, style)
+}
+
+pub fn ass_for_blocks(blocks: &[Block], scale: f64, style: &CaptionStyleLike) -> String {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let blocks = blocks(words, clip_start, clip_end, source_start, speed);
-    ass(&lines(&blocks, style.highlight), scale, style)
+    ass(&lines(blocks, style.highlight), scale, style)
 }
 
 /// The ffmpeg filter that burns an ASS file in: `ass=filename='C\:/out/captions.ass'`.
@@ -153,18 +160,35 @@ fn escape_path(path: &str) -> String {
 
 /// One word, with its time on the timeline.
 #[derive(Debug, Clone, PartialEq)]
-struct Placed {
-    start: f64,
-    end: f64,
-    text: String,
+pub struct Placed {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    covered: Vec<f64>,
 }
 
 /// One caption: the words shown together, with the times it is on screen.
 #[derive(Debug, Clone, PartialEq)]
-struct Block {
-    start: f64,
-    end: f64,
-    words: Vec<Placed>,
+pub struct Block {
+    pub start: f64,
+    pub end: f64,
+    pub words: Vec<Placed>,
+}
+
+impl Block {
+    pub fn text(&self) -> String {
+        self.words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn covered(&self) -> Vec<f64> {
+        let mut covered = Vec::new();
+        for source in self.words.iter().flat_map(|word| word.covered.iter().copied()) {
+            if !covered.contains(&source) {
+                covered.push(source);
+            }
+        }
+        covered
+    }
 }
 
 /// One `Dialogue` line: a caption with one word lit (or none, when highlighting is off).
@@ -178,12 +202,10 @@ struct Line {
 
 /// Every word of the clip that is heard in it, with where it is heard, cut into captions.
 ///
-/// This is `CaptionLayout.blocks(for:)` (`Captions.swift:217-278`) without the per-file fixes, which
-/// are the model's business (`CaptionFix`, `:44-50`): the words inside the clip, runs of talking
-/// broken by a pause or the end of a sentence, and each run cut into as few even phrases as keep
-/// every one of them short.
-fn blocks(
+/// Corrections refer to the original source times so timeline moves and trims retain them.
+pub fn blocks_with_fixes(
     words: &[Word],
+    fixes: &[CaptionFix],
     clip_start: f64,
     clip_end: f64,
     source_start: f64,
@@ -192,6 +214,7 @@ fn blocks(
     if !(clip_end > clip_start) {
         return Vec::new();
     }
+    let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
     // The part of the file the clip covers, in file seconds.
     let source_end = source_start + (clip_end - clip_start) * speed;
     // A time in the file, as a time on the timeline, kept inside the clip.
@@ -200,7 +223,10 @@ fn blocks(
     };
 
     // The words heard in the clip: most of the word has to be inside it (`Captions.swift:225-226`).
-    let mut heard: Vec<Placed> = Vec::new();
+    let mut entries: Vec<Placed> = Vec::new();
+    let mut previous = None;
+    let mut words: Vec<_> = words.iter().collect();
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
     for word in words {
         if !(word.start.is_finite() && word.end.is_finite()) {
             continue;
@@ -209,15 +235,46 @@ fn blocks(
         if middle < source_start || middle >= source_end {
             continue;
         }
-        let text = word.text.trim();
+        let previous = previous.replace(word.start);
+        let fix = fixes.iter().find(|fix| fix.matches(word.start));
         let start = at(word.start.max(source_start));
         let end = at(word.end.min(source_end));
+        if fix.is_some_and(|fix| fix.merged == Some(true)) {
+            if let Some(last) = entries.last_mut()
+                && last.covered.last().copied() == previous
+            {
+                last.end = last.end.max(end);
+                last.covered.push(word.start);
+            }
+            continue;
+        }
+        let text = fix.map_or(word.text.as_str(), |fix| fix.text.as_str()).trim();
         if text.is_empty() || end <= start {
             continue;
         }
-        heard.push(Placed { start, end, text: text.to_owned() });
+        entries.push(Placed { start, end, text: text.to_owned(), covered: vec![word.start] });
     }
-    heard.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut heard = Vec::new();
+    for entry in entries {
+        let parts: Vec<_> = entry.text.split_whitespace().collect();
+        if parts.len() < 2 {
+            heard.push(entry);
+            continue;
+        }
+        let weights: Vec<_> = parts.iter().map(|part| part.chars().count() + 1).collect();
+        let total = weights.iter().sum::<usize>() as f64;
+        let mut start = entry.start;
+        for (part, weight) in parts.into_iter().zip(weights) {
+            let end = start + (entry.end - entry.start) * weight as f64 / total;
+            heard.push(Placed {
+                start,
+                end,
+                text: part.to_owned(),
+                covered: entry.covered.clone(),
+            });
+            start = end;
+        }
+    }
 
     // Runs of talking: a pause, or a finished sentence, starts a new one (`:258-266`).
     let mut runs: Vec<Vec<Placed>> = Vec::new();
@@ -226,7 +283,8 @@ fn blocks(
             .last()
             .and_then(|run| run.last())
             .is_some_and(|last| {
-                word.start - last.end < PAUSE && !ends_sentence(&last.text)
+                word.covered == last.covered
+                    || (word.start - last.end < PAUSE && !ends_sentence(&last.text))
             });
         if joins {
             if let Some(run) = runs.last_mut() {
@@ -294,6 +352,9 @@ fn phrases(run: &[Placed]) -> Vec<Vec<Placed>> {
         let mut best: Option<usize> = None;
         let mut best_score = f64::INFINITY;
         for i in from..=upper {
+            if run[i].covered == run[i + 1].covered {
+                continue;
+            }
             let mut score = (ends[i] as f64 - target).abs();
             if run[i].text.ends_with(',') {
                 score -= 6.0;
@@ -365,6 +426,7 @@ fn ass(lines: &[Line], scale: f64, style: &CaptionStyleLike) -> String {
     // and a sixteenth of the point size is what reads the same at caption sizes.
     let border = if style.outline { (size * 0.06).max(1.0) } else { 0.0 };
     let primary = style_colour(base);
+    let outline_col = style_colour(style.outline_colour);
 
     let mut out = String::new();
     out.push_str("[Script Info]\n");
@@ -381,7 +443,7 @@ fn ass(lines: &[Line], scale: f64, style: &CaptionStyleLike) -> String {
     out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
     // Alignment 5 is the middle of the frame, which is where `\pos` then puts the caption.
     out.push_str(&format!(
-        "Style: Caption,{FONT},{size:.1},{primary},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,{border:.1},0,5,0,0,0,1\n",
+        "Style: Caption,{FONT},{size:.1},{primary},&H000000FF,{outline_col},&H00000000,-1,0,0,0,100,100,0,0,1,{border:.1},0,5,0,0,0,1\n",
         FONT = FONT,
     ));
     out.push('\n');
@@ -465,6 +527,16 @@ fn ass_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn blocks(
+        words: &[Word],
+        clip_start: f64,
+        clip_end: f64,
+        source_start: f64,
+        speed: f64,
+    ) -> Vec<Block> {
+        blocks_with_fixes(words, &[], clip_start, clip_end, source_start, speed)
+    }
+
     fn word(start: f64, end: f64, text: &str) -> Word {
         Word { start, end, text: text.to_owned() }
     }
@@ -480,6 +552,28 @@ mod tests {
 
     fn style() -> CaptionStyleLike {
         CaptionStyleLike::default()
+    }
+
+    #[test]
+    fn replacing_a_phrase_redistributes_its_time_and_clearing_it_drops_the_words() {
+        let mut project = crate::model::Project::default();
+        let asset = crate::model::Uuid::new();
+        let spoken = hello();
+        let covered = [0.0, 0.4, 0.8];
+        project.set_caption_text(asset, &covered, "Hi world");
+        let retimed = blocks_with_fixes(
+            &spoken, project.caption_fixes_for(asset), 5.0, 7.0, 0.0, 2.0,
+        );
+        assert_eq!(retimed.len(), 1);
+        assert_eq!(retimed[0].text(), "Hi world");
+        assert_eq!(retimed[0].covered(), covered);
+        assert!((retimed[0].words[0].end - 5.2).abs() < 1e-9);
+        assert!((retimed[0].words[1].end - 5.6).abs() < 1e-9);
+
+        project.set_caption_text(asset, &retimed[0].covered(), " \n ");
+        assert!(blocks_with_fixes(
+            &spoken, project.caption_fixes_for(asset), 5.0, 7.0, 0.0, 2.0,
+        ).is_empty());
     }
 
     #[test]

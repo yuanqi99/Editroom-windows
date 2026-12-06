@@ -13,6 +13,8 @@ pub struct Clock {
     /// Where the playhead is, in timeline seconds.
     time: Seconds,
     playing: bool,
+    /// Playback shuttle rate: 1.0 normal, 2.0/4.0 fast-forward, -1.0/-2.0/-4.0 reverse (`J`/`K`/`L`).
+    rate: f64,
     /// Play from the in point to the out point and no further, or from end back to start.
     pub looped: bool,
     /// Where playback began, for looping back to.
@@ -26,6 +28,7 @@ impl Clock {
         Clock {
             time: 0.0,
             playing: false,
+            rate: 1.0,
             looped: false,
             start_of_pass: 0.0,
             fps: if fps > 0.0 { fps } else { 30.0 },
@@ -38,6 +41,32 @@ impl Clock {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// J key: reverse shuttle (-1x -> -2x -> -4x).
+    pub fn shuttle_reverse(&mut self) {
+        self.rate = if self.playing && self.rate < 0.0 {
+            (self.rate * 2.0).max(-4.0)
+        } else {
+            -1.0
+        };
+        self.playing = true;
+        self.start_of_pass = self.time;
+    }
+
+    /// L key: forward shuttle (+1x -> +2x -> +4x).
+    pub fn shuttle_forward(&mut self) {
+        self.rate = if self.playing && self.rate > 0.0 {
+            (self.rate * 2.0).min(4.0)
+        } else {
+            1.0
+        };
+        self.playing = true;
+        self.start_of_pass = self.time;
     }
 
     pub fn fps(&self) -> f64 {
@@ -58,12 +87,14 @@ impl Clock {
 
     /// Starts playing from where the playhead is.
     pub fn play(&mut self) {
+        self.rate = 1.0;
         self.playing = true;
         self.start_of_pass = self.time;
     }
 
     pub fn pause(&mut self) {
         self.playing = false;
+        self.rate = 1.0;
     }
 
     pub fn toggle(&mut self) {
@@ -97,22 +128,41 @@ impl Clock {
             return false;
         }
         let prev_frame = (self.time * self.fps + 1e-9).floor() as i64;
-        let next = self.time + elapsed.max(0.0);
-        if next < to {
+        let step = elapsed.max(0.0) * self.rate;
+        let next = self.time + step;
+        if step >= 0.0 {
+            if next < to {
+                self.time = next;
+                let next_frame = (self.time * self.fps + 1e-9).floor() as i64;
+                return next_frame != prev_frame;
+            }
+            if self.looped {
+                // Back to the start of the pass, keeping the overshoot so a loop does not drift.
+                let span = (to - from).max(1e-6);
+                let overshoot = (next - to) % span;
+                self.time = from + overshoot;
+                self.start_of_pass = from;
+                true
+            } else {
+                self.time = to;
+                self.playing = false;
+                self.rate = 1.0;
+                true
+            }
+        } else if next > from {
             self.time = next;
             let next_frame = (self.time * self.fps + 1e-9).floor() as i64;
-            return next_frame != prev_frame;
-        }
-        if self.looped {
-            // Back to the start of the pass, keeping the overshoot so a loop does not drift.
+            next_frame != prev_frame
+        } else if self.looped {
             let span = (to - from).max(1e-6);
-            let overshoot = (next - to) % span;
-            self.time = from + overshoot;
-            self.start_of_pass = from;
+            let overshoot = (from - next) % span;
+            self.time = to - overshoot;
+            self.start_of_pass = to;
             true
         } else {
-            self.time = to;
+            self.time = from;
             self.playing = false;
+            self.rate = 1.0;
             true
         }
     }
@@ -162,6 +212,56 @@ pub fn simple_time(time: Seconds) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// Parses a user-entered timecode (`HH:MM:SS:FF`, `MM:SS:FF`, `MM:SS`, or decimal seconds) into
+/// seconds at `fps`. (`Project.swift:1255`, `Timecode.parse`.)
+pub fn parse_timecode(input: &str, fps: f64) -> Option<Seconds> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fps = if fps > 0.0 { fps } else { 30.0 };
+    if !trimmed.contains(':') && !trimmed.contains(';') {
+        let secs = trimmed.trim_end_matches('s').parse::<f64>().ok()?;
+        return (secs.is_finite() && secs >= 0.0).then_some(secs);
+    }
+    let parts: Vec<&str> = trimmed.split([':', ';']).collect();
+    match parts.len() {
+        2 => {
+            let m: f64 = parts[0].trim().parse().ok()?;
+            let s: f64 = parts[1].trim().parse().ok()?;
+            if m < 0.0 || s < 0.0 {
+                return None;
+            }
+            Some(m * 60.0 + s)
+        }
+        3 => {
+            let a: f64 = parts[0].trim().parse().ok()?;
+            let b: f64 = parts[1].trim().parse().ok()?;
+            let c: f64 = parts[2].trim().parse().ok()?;
+            if a < 0.0 || b < 0.0 || c < 0.0 {
+                return None;
+            }
+            // Treat `MM:SS:FF` when the last part is integer frames < fps, else `HH:MM:SS`.
+            if !parts[2].contains('.') && c < fps.ceil() {
+                Some(a * 60.0 + b + c / fps)
+            } else {
+                Some(a * 3600.0 + b * 60.0 + c)
+            }
+        }
+        4 => {
+            let h: f64 = parts[0].trim().parse().ok()?;
+            let m: f64 = parts[1].trim().parse().ok()?;
+            let s: f64 = parts[2].trim().parse().ok()?;
+            let f: f64 = parts[3].trim().parse().ok()?;
+            if h < 0.0 || m < 0.0 || s < 0.0 || f < 0.0 {
+                return None;
+            }
+            Some(h * 3600.0 + m * 60.0 + s + f / fps)
+        }
+        _ => None,
     }
 }
 

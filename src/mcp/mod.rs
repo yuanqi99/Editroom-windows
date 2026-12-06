@@ -26,6 +26,7 @@
 // it needs by path rather than through them.
 #![allow(unused_imports)]
 
+pub mod http;
 pub mod protocol;
 pub mod retime;
 pub mod server;

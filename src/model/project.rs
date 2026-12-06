@@ -224,6 +224,78 @@ pub struct CaptionFix {
     pub merged: Option<bool>,
 }
 
+impl CaptionFix {
+    pub fn matches(&self, source_start: f64) -> bool {
+        (self.start - source_start).abs() < 0.0005
+    }
+}
+
+mod caption_fix_arrays {
+    use super::{CaptionFix, Uuid};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Asset(Uuid),
+        Fixes(Vec<CaptionFix>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Format {
+        Legacy(Vec<(Uuid, Vec<CaptionFix>)>),
+        Swift(Vec<Entry>),
+    }
+
+    pub fn serialize<S>(
+        fixes: &Option<Vec<(Uuid, Vec<CaptionFix>)>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let Some(fixes) = fixes else {
+            return serializer.serialize_none();
+        };
+        let mut seq = serializer.serialize_seq(Some(fixes.len() * 2))?;
+        for (asset, fixes) in fixes {
+            seq.serialize_element(asset)?;
+            seq.serialize_element(fixes)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<Option<Vec<(Uuid, Vec<CaptionFix>)>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(format) = Option::<Format>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        match format {
+            Format::Legacy(pairs) => Ok(Some(pairs)),
+            Format::Swift(entries) => {
+                let mut pairs = Vec::with_capacity(entries.len() / 2);
+                let mut entries = entries.into_iter();
+                while let Some(entry) = entries.next() {
+                    let (Entry::Asset(asset), Some(Entry::Fixes(fixes))) = (entry, entries.next())
+                    else {
+                        return Err(serde::de::Error::custom(
+                            "captionFixes must alternate an asset UUID and its corrections",
+                        ));
+                    };
+                    pairs.push((asset, fixes));
+                }
+                Ok(Some(pairs))
+            }
+        }
+    }
+}
+
 /// A folder of media on disk, linked to the project. (`MediaFolders.swift:7`.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaFolder {
@@ -294,11 +366,12 @@ pub struct Project {
     pub magic_history: Option<Vec<MagicEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captions: Option<CaptionTrack>,
-    /// Keyed by clip, as Swift's dictionary of a non-string key; see `docs/spec-model.md` §7.2.
+    /// Corrections keyed by source asset. Swift writes its UUID dictionary as alternating elements.
     #[serde(
         rename = "captionFixes",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        with = "caption_fix_arrays"
     )]
     pub caption_fixes: Option<Vec<(Uuid, Vec<CaptionFix>)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +436,48 @@ impl Project {
         self.assets.iter().find(|asset| asset.id == id)
     }
 
+    pub fn caption_fixes_for(&self, asset: Uuid) -> &[CaptionFix] {
+        self.caption_fixes
+            .iter()
+            .flatten()
+            .find(|(id, _)| *id == asset)
+            .map_or(&[], |(_, fixes)| fixes.as_slice())
+    }
+
+    /// Each covered time refers to a word in the source transcript.
+    pub fn set_caption_text(&mut self, asset: Uuid, covered: &[f64], text: &str) {
+        if covered.is_empty() {
+            return;
+        }
+        let words: Vec<_> = text.split_whitespace().collect();
+        let mut fixes = self.caption_fixes_for(asset).to_vec();
+        let joined = words.join(" ");
+        for (index, source) in covered.iter().copied().enumerate() {
+            fixes.retain(|fix| !fix.matches(source));
+            let (text, merged) = if words.is_empty() {
+                ("", None)
+            } else if words.len() == covered.len() {
+                (words[index], None)
+            } else if index == 0 {
+                (joined.as_str(), None)
+            } else {
+                ("", Some(true))
+            };
+            fixes.push(CaptionFix {
+                start: source,
+                text: text.to_owned(),
+                merged,
+            });
+        }
+        fixes.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let all = self.caption_fixes.get_or_insert_with(Vec::new);
+        if let Some((_, previous)) = all.iter_mut().find(|(id, _)| *id == asset) {
+            *previous = fixes;
+        } else {
+            all.push((asset, fixes));
+        }
+    }
+
     pub fn clip(&self, id: Uuid) -> Option<&Clip> {
         self.clips.iter().find(|clip| clip.id == id)
     }
@@ -401,13 +516,19 @@ impl Project {
         markers
     }
 
-    /// The range an export writes: the in and out points when both are set, else the whole edit.
-    /// (`Project.swift:614`.)
+    /// The range an export or loop covers: honours single-sided In or Out as well as both
+    /// (`Project.swift:614`).
     pub fn play_range(&self) -> (Seconds, Seconds) {
         let total = self.duration();
-        match (self.in_point, self.out_point) {
-            (Some(start), Some(end)) if end > start => (start.min(total), end.min(total)),
-            _ => (0.0, total),
+        if self.in_point.is_none() && self.out_point.is_none() {
+            return (0.0, total);
+        }
+        let a = self.in_point.unwrap_or(0.0).clamp(0.0, total);
+        let b = self.out_point.unwrap_or(total).clamp(0.0, total);
+        if b > a + 1e-6 {
+            (a, b)
+        } else {
+            (0.0, total)
         }
     }
 
@@ -426,6 +547,9 @@ impl Project {
         for clip in &mut self.clips {
             clip.start = clip.start.max(0.0);
             clip.clamp_fades();
+            if let Some(tr) = clip.transform.as_mut() {
+                tr.fit(clip.duration);
+            }
         }
         let still_captioned = self.clips.iter().any(|clip| clip.captioned == Some(true));
         if !still_captioned {
@@ -516,6 +640,28 @@ mod tests {
         let json = r#"{"project":{"width":1920,"height":1080,"fps":30,"settingsLocked":false,"videoTracks":[],"audioTracks":[],"clips":[],"assets":[]}}"#;
         let document = SavedDocument::from_json(json.as_bytes()).unwrap();
         assert_eq!(document.version, 1);
+    }
+
+    #[test]
+    fn caption_fixes_round_trip_through_swift_and_legacy_windows_array_shapes() {
+        let asset = "6F1D8C64-0000-4000-8000-000000000001";
+        let fixes = serde_json::json!([
+            {"start": 0.5, "text": "corrected"},
+            {"start": 1.0, "text": "", "merged": true}
+        ]);
+        let swift = serde_json::json!([asset, fixes]);
+        let legacy = serde_json::json!([[asset.to_ascii_lowercase(), fixes]]);
+        for input in [swift.clone(), legacy] {
+            let mut document = serde_json::to_value(SavedDocument::new(Project::default())).unwrap();
+            document["project"]["captionFixes"] = input;
+            let opened = SavedDocument::from_json(document.to_string().as_bytes()).unwrap();
+            let saved: serde_json::Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+            assert_eq!(
+                saved["project"]["captionFixes"],
+                swift,
+                "writes the macOS array shape"
+            );
+        }
     }
 
     #[test]

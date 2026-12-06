@@ -6,6 +6,7 @@ mod i18n;
 mod magic;
 mod mcp;
 mod model;
+mod settings;
 mod shot;
 mod theme;
 mod ui;
@@ -287,11 +288,14 @@ fn main() -> Result<(), cpui::Error> {
         return Ok(());
     }
 
+    editor.start_recovery();
+    editor.start_live_mcp();
+    let initial_palette = editor.palette();
     let options = Options::new("Editroom")
         .size(WINDOW_W, WINDOW_H)
         .min_size(960.0, 600.0)
         // The bar is drawn by `ui::title_bar`, as Editroom draws it on macOS.
         .decorations(false)
-        .theme(theme::cpui_theme(theme::AppTheme::Dark.palette(true)));
+        .theme(theme::cpui_theme(initial_palette));
     cpui::run(options, editor)
 }

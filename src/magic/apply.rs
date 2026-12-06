@@ -35,6 +35,21 @@ pub fn apply(project: &mut Project, history: &mut History, edits: &[Edit]) -> Ou
     outcome
 }
 
+/// Applies `edits` directly onto `project` without pushing intermediate undo snapshots, so a
+/// multi-beat `MagicShow` can be wrapped in one atomic `begin_live` / `commit_live` undo step
+/// (`DL-077` / `MG-030`).
+pub fn apply_direct(project: &mut Project, edits: &[Edit]) -> Outcome {
+    let mut scratch = History::new();
+    let mut outcome = Outcome::default();
+    for edit in edits {
+        match apply_one(project, &mut scratch, edit) {
+            Ok(line) => outcome.done.push(line),
+            Err(why) => outcome.skipped.push(why),
+        }
+    }
+    outcome
+}
+
 fn apply_one(project: &mut Project, history: &mut History, edit: &Edit) -> Result<String, String> {
     // A clip that is no longer in the project is reported, never silently skipped.
     let named = match edit {
@@ -46,9 +61,13 @@ fn apply_one(project: &mut Project, history: &mut History, edit: &Edit) -> Resul
         | Edit::Gain { clip, .. }
         | Edit::FadeIn { clip, .. }
         | Edit::FadeOut { clip, .. }
-        | Edit::Transition { clip, .. } => Some(*clip),
+        | Edit::Transition { clip, .. }
+        | Edit::Grade { clip, .. }
+        | Edit::Zoom { clip, .. }
+        | Edit::SpeedRamp { clip, .. }
+        | Edit::RemoveSilence { clip, .. } => Some(*clip),
         Edit::Remove { clips } => clips.first().copied(),
-        Edit::Title { .. } => None,
+        Edit::Title { .. } | Edit::SetCaptions { .. } => None,
     };
     if let Some(id) = named {
         if project.clip(id).is_none() {
@@ -199,6 +218,122 @@ fn apply_one(project: &mut Project, history: &mut History, edit: &Edit) -> Resul
                 }
             });
             Ok(format!("put a {} at the cut", kind.label()))
+        }
+        Edit::Grade { clip, look } => {
+            let target = *clip;
+            let look = look.clone();
+            history.mutate(project, |project| {
+                if let Some(clip) = project.clip_mut(target) {
+                    let g = clip
+                        .grade
+                        .get_or_insert_with(crate::model::ColorGrade::default);
+                    g.look = Some(look.clone());
+                    if g.look_intensity <= 0.0 {
+                        g.look_intensity = 1.0;
+                    }
+                }
+            });
+            Ok(format!("applied {look} look"))
+        }
+        Edit::Zoom { clip, mode, amount } => {
+            let target = *clip;
+            let (mode, amount) = (*mode, *amount);
+            history.mutate(project, |project| {
+                if let Some(c) = project.clip_mut(target) {
+                    let tr = c.transform.get_or_insert_with(crate::model::ClipTransform::default);
+                    match mode {
+                        None => {
+                            tr.zoom = None;
+                        }
+                        Some(m) => {
+                            let d = c.duration.max(0.5);
+                            tr.scale = amount.clamp(1.02, 2.0);
+                            tr.zoom = Some(crate::model::ZoomMove {
+                                mode: m,
+                                from: Some(1.0),
+                                p1: 0.0,
+                                p2: (d * 0.45).max(0.2),
+                                p3: (d * 0.55).min(d),
+                                p4: d,
+                                smooth: true,
+                            });
+                        }
+                    }
+                }
+            });
+            Ok(match mode {
+                Some(m) => format!("set zoom {m:?}"),
+                None => "cleared zoom".into(),
+            })
+        }
+        Edit::SpeedRamp { clip, ramp } => {
+            let target = *clip;
+            let ramp = *ramp;
+            history.mutate(project, |project| {
+                if let Some(c) = project.clip_mut(target) {
+                    c.ramp = ramp;
+                }
+            });
+            Ok(if ramp.is_some() {
+                "applied speed ramp".into()
+            } else {
+                "cleared speed ramp".into()
+            })
+        }
+        Edit::SetCaptions { enable } => {
+            let enable = *enable;
+            history.mutate(project, |project| {
+                if enable {
+                    project.captions.get_or_insert_with(crate::model::CaptionTrack::default);
+                    for c in &mut project.clips {
+                        if matches!(c.kind, ClipKind::Video | ClipKind::Audio) {
+                            c.captioned = Some(true);
+                        }
+                    }
+                } else {
+                    project.captions = None;
+                    for c in &mut project.clips {
+                        c.captioned = None;
+                    }
+                }
+            });
+            Ok(if enable {
+                "enabled captions track".into()
+            } else {
+                "removed captions track".into()
+            })
+        }
+        Edit::RemoveSilence { clip, gaps } => {
+            let target = *clip;
+            let mut sorted = gaps.clone();
+            // Process from latest gap to earliest so earlier timestamps stay valid!
+            sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut removed = 0usize;
+            history.mutate(project, |project| {
+                for (gs, ge) in sorted {
+                    // Find whichever piece of the clip covers `[gs, ge]` on the same track.
+                    let Some(owner) = project
+                        .clips
+                        .iter()
+                        .find(|c| {
+                            (c.id == target || c.start <= gs + 1e-3)
+                                && c.start < gs
+                                && c.end() > ge
+                        })
+                        .map(|c| c.id)
+                    else {
+                        continue;
+                    };
+                    let right_ids = edit::split(project, &[owner], ge).created;
+                    let _ = right_ids;
+                    let mid_ids = edit::split(project, &[owner], gs).created;
+                    if !mid_ids.is_empty() {
+                        edit::remove(project, &mid_ids, true);
+                        removed += 1;
+                    }
+                }
+            });
+            Ok(format!("removed {removed} silent pause(s)"))
         }
     }
 }

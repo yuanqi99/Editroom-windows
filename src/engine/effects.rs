@@ -351,8 +351,20 @@ fn rounded_rect_distance(mask: &ClipMask) -> String {
         "{}*min({half_w},{half_h})",
         num((mask.corners / 100.0).clamp(0.0, 1.0))
     );
-    let qx = format!("abs(X-{centre_x})-({half_w}-{radius})");
-    let qy = format!("abs(Y-{centre_y})-({half_h}-{radius})");
+    let rot_deg = mask.rotation;
+    let (dx, dy) = if rot_deg.abs() > 1e-4 {
+        let rad = rot_deg.to_radians();
+        let c = num(rad.cos());
+        let s = num(rad.sin());
+        (
+            format!("((X-{centre_x})*{c}+(Y-{centre_y})*{s})"),
+            format!("(-(X-{centre_x})*{s}+(Y-{centre_y})*{c})"),
+        )
+    } else {
+        (format!("(X-{centre_x})"), format!("(Y-{centre_y})"))
+    };
+    let qx = format!("abs({dx})-({half_w}-{radius})");
+    let qy = format!("abs({dy})-({half_h}-{radius})");
     format!("(min(max({qx},{qy}),0)+hypot(max({qx},0),max({qy},0))-{radius})")
 }
 

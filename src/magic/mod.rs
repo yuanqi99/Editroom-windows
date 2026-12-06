@@ -9,7 +9,9 @@
 //! can be put in front of it later by turning its tool calls into the same [`Edit`] list
 //! (`docs/spec-engine.md` §7.4), and everything downstream keeps working.
 
+pub mod agent;
 pub mod apply;
+pub mod auto_edit;
 pub mod llm;
 pub mod planner;
 pub mod show;

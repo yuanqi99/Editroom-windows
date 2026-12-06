@@ -186,6 +186,8 @@ pub struct Input {
     pub fade_out: f64,
     /// Whether this input contributes a picture.
     pub video: bool,
+    /// Whether this input is a still image (`ClipKind::Image`), requiring `-loop 1` in FFmpeg.
+    pub is_image: bool,
     /// The colour grade and levels applied to this picture, if any.
     pub grade: Option<crate::model::ColorGrade>,
     pub levels: Option<crate::model::LevelsAdjust>,
@@ -193,6 +195,23 @@ pub struct Input {
     /// filter chains by engine::effects.
     pub effects: String,
     pub sound_effects: String,
+    /// Offset on the exported timeline (seconds relative to export `from`), for audio `adelay`
+    /// and gap-preserving video placement.
+    pub timeline_offset: f64,
+    /// Fade curve names for FFmpeg `afade`/`fade`.
+    pub fade_in_curve: crate::model::FadeCurve,
+    pub fade_out_curve: crate::model::FadeCurve,
+    /// Reverse playback (`clip.reversed`) and freeze-frame hold (`clip.is_freeze()`).
+    pub reversed: bool,
+    pub freeze: bool,
+    /// Whether the source media file itself is HDR (PQ/HLG/BT.2020), for HDR->SDR tone mapping (`EN-051`).
+    pub src_hdr: bool,
+    /// Optional picture transform (scale + normalized x/y offset + optional ZoomMove/AxisMove).
+    pub transform: Option<crate::model::ClipTransform>,
+    /// Optional four-point speed ramp in source seconds (`EN-049`).
+    pub ramp: Option<crate::model::SpeedRamp>,
+    /// Export-relative `(start_s, end_s, duck_db)` intervals where this audio track ducks under speech.
+    pub duck_intervals: Vec<(f64, f64, f64)>,
 }
 
 /// A ready-to-run export.
@@ -214,12 +233,137 @@ impl Plan {
 }
 
 /// The part of `clip` that falls inside `from`…`to`, as the source in-point and the length to play.
-/// A clip that starts before the range begins plays from where the range cuts in.
-fn clip_within(clip: &crate::model::Clip, from: f64, to: f64) -> (f64, f64) {
+/// For reversed clips (`source_start` counted from asset tail), maps back to the forward file span
+/// that will then be reversed by `reverse` / `areverse`.
+fn clip_within(
+    project: &Project,
+    clip: &crate::model::Clip,
+    from: f64,
+    to: f64,
+) -> (f64, f64) {
     let start = clip.start.max(from);
     let end = clip.end().min(to);
-    let into = ((start - clip.start) * clip.speed.max(0.01)).max(0.0);
-    (clip.source_start + into, (end - start).max(0.0))
+    let duration = (end - start).max(0.0);
+    let speed = clip.speed.max(0.01);
+    let into = ((start - clip.start) * speed).max(0.0);
+    if clip.reversed.unwrap_or(false)
+        && let Some(asset) = clip.asset_id.and_then(|id| project.asset(id))
+        && asset.duration > 0.0
+    {
+        let span = duration * speed;
+        let forward_end = (asset.duration - (clip.source_start + into)).clamp(0.0, asset.duration);
+        let forward_start = (forward_end - span).max(0.0);
+        return (forward_start, duration);
+    }
+    (clip.source_start + into, duration)
+}
+
+/// Maps `FadeCurve` to FFmpeg `afade` curve name.
+fn afade_curve(curve: crate::model::FadeCurve) -> &'static str {
+    match curve {
+        crate::model::FadeCurve::Linear => "tri",
+        crate::model::FadeCurve::EaseIn => "qsin",
+        crate::model::FadeCurve::EaseOut => "esin",
+        crate::model::FadeCurve::Smooth => "hsin",
+    }
+}
+
+/// Builds an FFmpeg zoom/pan filter for a non-identity `ClipTransform` on a `width×height` frame.
+/// Supports both static transforms (`scale+pad+crop`) and animated `ZoomMove` (`zoompan`, `EN-047`).
+fn transform_filter(
+    transform: crate::model::ClipTransform,
+    width: u32,
+    height: u32,
+    fps: f64,
+    alpha: bool,
+) -> String {
+    if transform.is_identity() {
+        return String::new();
+    }
+    if transform.zoom.is_some() || transform.x_move.is_some() || transform.y_move.is_some() {
+        let ramp_expr = |mode: crate::model::ZoomMode,
+                         p1: f64,
+                         p2: f64,
+                         p3: f64,
+                         p4: f64,
+                         from_v: f64,
+                         to_v: f64,
+                         smooth: bool|
+         -> String {
+            let delta = to_v - from_v;
+            let ease = |u: String| {
+                if smooth {
+                    format!("(({u})*({u})*(3-2*({u})))")
+                } else {
+                    u
+                }
+            };
+            match mode {
+                crate::model::ZoomMode::ZoomIn => {
+                    let d = (p2 - p1).max(0.01);
+                    let k = ease(format!("(it-{p1:.4})/{d:.4}"));
+                    format!("if(lte(it,{p1:.4}),{from_v:.4},if(gte(it,{p2:.4}),{to_v:.4},{from_v:.4}+{delta:.4}*{k}))")
+                }
+                crate::model::ZoomMode::ZoomOut => {
+                    let d = (p4 - p3).max(0.01);
+                    let k = ease(format!("(it-{p3:.4})/{d:.4}"));
+                    format!("if(lte(it,{p3:.4}),{to_v:.4},if(gte(it,{p4:.4}),{from_v:.4},{to_v:.4}-{delta:.4}*{k}))")
+                }
+                crate::model::ZoomMode::InOut => {
+                    let d1 = (p2 - p1).max(0.01);
+                    let d2 = (p4 - p3).max(0.01);
+                    let k1 = ease(format!("(it-{p1:.4})/{d1:.4}"));
+                    let k2 = ease(format!("(it-{p3:.4})/{d2:.4}"));
+                    format!(
+                        "if(lte(it,{p1:.4}),{from_v:.4},if(lt(it,{p2:.4}),{from_v:.4}+{delta:.4}*{k1},if(lte(it,{p3:.4}),{to_v:.4},if(lt(it,{p4:.4}),{to_v:.4}-{delta:.4}*{k2},{from_v:.4}))))"
+                    )
+                }
+            }
+        };
+        let z_expr = if let Some(z) = transform.zoom {
+            let from_s = z.from.unwrap_or(1.0).clamp(1.0, 10.0);
+            let to_s = transform.scale.clamp(1.0, 10.0);
+            ramp_expr(z.mode, z.p1, z.p2, z.p3, z.p4, from_s, to_s, z.smooth)
+        } else {
+            format!("{:.4}", transform.scale.clamp(1.05, 10.0))
+        };
+        let cx_expr = if let Some(xm) = transform.x_move {
+            let from_cx = (0.5 - xm.from).clamp(0.0, 1.0);
+            let to_cx = (0.5 - transform.x).clamp(0.0, 1.0);
+            ramp_expr(xm.mode, xm.p1, xm.p2, xm.p3, xm.p4, from_cx, to_cx, xm.smooth)
+        } else {
+            format!("{:.4}", (0.5 - transform.x).clamp(0.0, 1.0))
+        };
+        let cy_expr = if let Some(ym) = transform.y_move {
+            let from_cy = (0.5 - ym.from).clamp(0.0, 1.0);
+            let to_cy = (0.5 - transform.y).clamp(0.0, 1.0);
+            ramp_expr(ym.mode, ym.p1, ym.p2, ym.p3, ym.p4, from_cy, to_cy, ym.smooth)
+        } else {
+            format!("{:.4}", (0.5 - transform.y).clamp(0.0, 1.0))
+        };
+        return format!(
+            "zoompan=z='{z_expr}':x='(iw-iw/zoom)*({cx_expr})':y='(ih-ih/zoom)*({cy_expr})':d=1:s={width}x{height}:fps={fps:.4}"
+        );
+    }
+    let s = transform.scale.clamp(0.05, 10.0);
+    let sw = (((f64::from(width) * s).round() as i64).max(2) & !1) as i64;
+    let sh = (((f64::from(height) * s).round() as i64).max(2) & !1) as i64;
+    let w = i64::from(width);
+    let h = i64::from(height);
+    let dx = (transform.x * f64::from(width)).round() as i64;
+    let dy = (transform.y * f64::from(height)).round() as i64;
+    let pad_color = if alpha { "black@0.0" } else { "black" };
+    let margin_x = dx.abs() + (w - sw).max(0) + 2;
+    let margin_y = dy.abs() + (h - sh).max(0) + 2;
+    let pw = ((sw + margin_x * 2) + 1) & !1;
+    let ph = ((sh + margin_y * 2) + 1) & !1;
+    let place_x = (pw - sw) / 2 + dx;
+    let place_y = (ph - sh) / 2 + dy;
+    let crop_x = (pw - w) / 2;
+    let crop_y = (ph - h) / 2;
+    format!(
+        "scale={sw}:{sh}:flags=lanczos,pad={pw}:{ph}:{place_x}:{place_y}:color={pad_color},crop={w}:{h}:{crop_x}:{crop_y}"
+    )
 }
 
 /// Escapes a title for `drawtext`, which reads `'`, `:` and `%` as syntax.
@@ -240,11 +384,33 @@ fn drawtext_escape(text: &str) -> String {
 /// The font a title is drawn with when it names none. Editroom falls back to the system font
 /// (`TextStyle.font_name` empty means exactly that); this is Windows' own UI face, and the filter
 /// needs the drive colon escaped.
-fn default_font() -> &'static str {
+/// Resolves a title's `font_name` and `bold` weight to a real Windows/Linux font path for FFmpeg `drawtext`.
+fn font_file_for(font_name: &str, bold: bool) -> String {
     if cfg!(windows) {
-        r"C\:/Windows/Fonts/msyh.ttc"
+        let lower = font_name.trim().to_ascii_lowercase();
+        let file = match (lower.as_str(), bold) {
+            ("simhei" | "黑体", _) => "simhei.ttf",
+            ("simsun" | "宋体", _) => "simsun.ttc",
+            ("kaiti" | "楷体", _) => "simkai.ttf",
+            ("arial", true) => "arialbd.ttf",
+            ("arial", false) => "arial.ttf",
+            ("georgia", true) => "georgiab.ttf",
+            ("georgia", false) => "georgia.ttf",
+            ("consolas", true) => "consolab.ttf",
+            ("consolas", false) => "consola.ttf",
+            ("impact", _) => "impact.ttf",
+            (_, true) => "msyhbd.ttc",
+            (_, false) => "msyh.ttc",
+        };
+        let full = std::path::Path::new(r"C:\Windows\Fonts").join(file);
+        if full.exists() {
+            return format!("C\\:/Windows/Fonts/{file}");
+        }
+        r"C\:/Windows/Fonts/msyh.ttc".to_owned()
+    } else if bold {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".to_owned()
     } else {
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_owned()
     }
 }
 
@@ -299,6 +465,8 @@ fn picture_chain(
     index: usize,
     clip: &crate::model::Clip,
     geometry: &str,
+    width: u32,
+    height: u32,
     fps: f64,
     alpha: bool,
     // Whether the sequence is HDR, which decides if the source needs a tone map first.
@@ -310,12 +478,11 @@ fn picture_chain(
         // The plane has to exist before anything writes into it.
         chain.push_str(",format=yuva420p");
     }
-    // Colour first, on the full-resolution picture, then timing. HDR sources are tone mapped into
-    // the sequence's space before the grade, its levels and any look (a built-in one or a .cube).
+    // Colour first, on the full-resolution picture, then effects, transform, and timing.
     let colour = crate::engine::grade::picture_chain(
         input.grade.as_ref(),
         input.levels.as_ref(),
-        hdr,
+        input.src_hdr,
         hdr,
     );
     if !colour.is_empty() {
@@ -333,13 +500,66 @@ fn picture_chain(
         chain.push(',');
         chain.push_str(&effects);
     }
-    if (input.speed - 1.0).abs() > 1e-6 {
-        // Faster means fewer output frames for the same source: divide the timestamps.
-        chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
-    } else {
-        chain.push_str(",setpts=PTS-STARTPTS");
+    if let Some(t) = input.transform {
+        let tf = transform_filter(t, width, height, fps, alpha);
+        if !tf.is_empty() {
+            chain.push(',');
+            chain.push_str(&tf);
+        }
     }
-    chain.push_str(&format!(",trim=0:{:.6}", input.duration));
+    if input.freeze {
+        chain.push_str(&format!(
+            ",trim=start_frame=0:end_frame=1,tpad=stop_mode=clone:stop_duration={:.6},setpts=PTS-STARTPTS,trim=0:{:.6}",
+            input.duration, input.duration
+        ));
+    } else if let Some(ramp) = input.ramp {
+        // Multi-segment speed ramp curve (`EN-049`), rebased to this input's `-ss` start.
+        let shifted = crate::model::SpeedRamp {
+            in_from: (ramp.in_from - input.source_start).max(0.0),
+            in_to: (ramp.in_to - input.source_start).max(0.0),
+            out_from: (ramp.out_from - input.source_start).max(0.0),
+            out_to: (ramp.out_to - input.source_start).max(0.0),
+            ..ramp
+        };
+        let footage = crate::mcp::retime::source_length(clip).max(input.duration * input.speed).max(0.05);
+        let segs = crate::engine::ramp::segments(&shifted, input.speed, 0.0, footage);
+        if segs.len() > 1 {
+            let pre = format!("rvp{index}");
+            let fan: String = (0..segs.len()).map(|i| format!("[rv{index}_{i}]")).collect();
+            let mut sub = vec![format!("{chain}[{pre}];[{pre}]split={}{fan}", segs.len())];
+            for (i, seg) in segs.iter().enumerate() {
+                let sp = seg.speed.clamp(0.05, 100.0);
+                sub.push(format!(
+                    "[rv{index}_{i}]trim=start={:.6}:end={:.6},setpts=(PTS-STARTPTS)/{sp:.6}[rvs{index}_{i}]",
+                    seg.source_start, seg.source_end
+                ));
+            }
+            let joined: String = (0..segs.len()).map(|i| format!("[rvs{index}_{i}]")).collect();
+            sub.push(format!(
+                "{joined}concat=n={}:v=1:a=0,fps={fps:.6},trim=0:{:.6},setpts=PTS-STARTPTS",
+                segs.len(),
+                input.duration
+            ));
+            chain = sub.join(";");
+        } else {
+            let sp = segs.first().map(|s| s.speed).unwrap_or(input.speed).clamp(0.05, 100.0);
+            chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{sp:.6},trim=0:{:.6}", input.duration));
+        }
+        if input.reversed {
+            chain.push_str(",reverse,setpts=PTS-STARTPTS");
+        }
+    } else {
+        if (input.speed - 1.0).abs() > 1e-6 {
+            // Faster means fewer output frames for the same source: divide the timestamps.
+            chain.push_str(&format!(",setpts=(PTS-STARTPTS)/{:.6}", input.speed));
+        } else {
+            chain.push_str(",setpts=PTS-STARTPTS");
+        }
+        chain.push_str(&format!(",trim=0:{:.6}", input.duration));
+        if input.reversed {
+            chain.push_str(",reverse,setpts=PTS-STARTPTS");
+        }
+    }
     if input.fade_in > 0.0 {
         chain.push_str(&format!(",fade=t=in:st=0:d={:.6}", input.fade_in));
     }
@@ -406,10 +626,19 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         return Err(ExportError::Empty);
     }
 
-    // The clips that fall inside the range: the bottom video track is the picture everything else
-    // lies on, the tracks above it are drawn over that picture, and the audio is mixed separately.
+    // The clips that fall inside the range: skip hidden video tracks (`EN-047`) and muted/non-solo
+    // audio tracks (`EN-046`).
     let in_range = |start: f64, end: f64| end > from + 1e-9 && start < to - 1e-9;
-    let bottom = project.video_tracks.first().map(|track| track.id);
+    let is_track_visible = |track_id: crate::model::Uuid| {
+        project
+            .track(track_id)
+            .is_none_or(|track| !track.hidden)
+    };
+    let bottom = project
+        .video_tracks
+        .iter()
+        .find(|track| !track.hidden)
+        .map(|track| track.id);
 
     let mut pictures: Vec<&crate::model::Clip> = project
         .clips
@@ -417,29 +646,29 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         .filter(|clip| {
             matches!(clip.kind, ClipKind::Video | ClipKind::Image)
                 && Some(clip.track_id) == bottom
+                && is_track_visible(clip.track_id)
                 && in_range(clip.start, clip.end())
         })
         .collect();
     pictures.sort_by(|a, b| a.start.total_cmp(&b.start));
 
-    // Titles and solids, and anything on a video track above the bottom one, are layers.
+    // Titles and solids, and anything on a visible video track above the bottom one, are layers.
     let mut layers: Vec<&crate::model::Clip> = project
         .clips
         .iter()
         .filter(|clip| {
-            // Titles and solids are layers wherever they sit. A picture above the bottom track is
-            // a layer too, once its input is collected before the graph is built.
+            if !is_track_visible(clip.track_id) {
+                return false;
+            }
             let track_index = project
                 .video_tracks
                 .iter()
                 .position(|track| track.id == clip.track_id);
             let is_layer_kind = matches!(clip.kind, ClipKind::Text | ClipKind::Solid);
-            let above_bottom = track_index.is_some_and(|index| index > 0);
+            let above_bottom = Some(clip.track_id) != bottom && track_index.is_some();
             (is_layer_kind || above_bottom) && in_range(clip.start, clip.end())
         })
         .collect();
-    // Layers are drawn bottom track first, then up, and in time order inside a track: that is the
-    // order that makes an overlapping layer cover the one under it rather than the other way round.
     let rank = |clip: &crate::model::Clip| {
         project
             .video_tracks
@@ -449,10 +678,36 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
     };
     layers.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.start.total_cmp(&b.start)));
 
+    let any_solo = project.any_solo();
     let mut sounds: Vec<&crate::model::Clip> = project
         .clips
         .iter()
-        .filter(|clip| clip.kind == ClipKind::Audio && in_range(clip.start, clip.end()))
+        .filter(|clip| {
+            if !in_range(clip.start, clip.end()) {
+                return false;
+            }
+            if clip.kind == ClipKind::Audio {
+                return project
+                    .track(clip.track_id)
+                    .is_none_or(|track| track.is_audible(any_solo));
+            }
+            // Also include embedded audio from un-detached Video clips (`audio.rs:524-545`),
+            // matching live playback so non-separated videos never export silently.
+            if clip.kind == ClipKind::Video
+                && !clip.is_freeze()
+                && !crate::model::edit::video_audio_separated(project, clip)
+                && clip
+                    .asset_id
+                    .and_then(|id| project.asset(id))
+                    .is_some_and(|a| a.has_audio)
+            {
+                return !any_solo
+                    && project
+                        .track(clip.track_id)
+                        .is_none_or(|track| !track.hidden && !track.muted);
+            }
+            false
+        })
         .collect();
     sounds.sort_by(|a, b| a.start.total_cmp(&b.start));
 
@@ -460,9 +715,6 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         return Err(ExportError::Empty);
     }
 
-    // Every input in one list, so the filter graph can name them by index. The bottom track's
-    // pictures come first, then the sound, then the pictures that sit above them — appending the
-    // upper ones last keeps the indices of the first two groups what they always were.
     let mut inputs: Vec<Input> = Vec::new();
     for clip in &pictures {
         let asset = clip
@@ -473,9 +725,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         if !path.exists() {
             return Err(ExportError::Missing(path.display().to_string()));
         }
-        // Trimmed to the export range: a clip that hangs past it keeps only the part inside, and
-        // its source in-point moves with the trim.
-        let (source_start, duration) = clip_within(clip, from, to);
+        let (source_start, duration) = clip_within(project, clip, from, to);
+        let src_hdr = crate::engine::probe::is_hdr(&path);
         inputs.push(Input {
             path,
             source_start,
@@ -485,10 +736,20 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             fade_in: clip.fade_in.min(duration),
             fade_out: clip.fade_out.min(duration),
             video: true,
+            is_image: clip.kind == ClipKind::Image,
             grade: clip.grade.clone(),
             levels: clip.levels,
             effects: crate::engine::effects::video_chain(clip),
             sound_effects: crate::engine::effects::audio_chain(clip),
+            timeline_offset: (clip.start - from).max(0.0),
+            fade_in_curve: clip.in_curve(),
+            fade_out_curve: clip.out_curve(),
+            reversed: clip.reversed.unwrap_or(false),
+            freeze: clip.is_freeze(),
+            src_hdr,
+            transform: clip.transform,
+            ramp: clip.ramp,
+            duck_intervals: Vec::new(),
         });
     }
     let picture_inputs = inputs.len();
@@ -501,28 +762,98 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         if !path.exists() {
             return Err(ExportError::Missing(path.display().to_string()));
         }
-        let (source_start, duration) = clip_within(clip, from, to);
+        let (source_start, duration) = clip_within(project, clip, from, to);
+        let track_gain = project
+            .track(clip.track_id)
+            .map(|t| t.gain_db)
+            .unwrap_or(0.0);
+        let duck_intervals: Vec<(f64, f64, f64)> = project
+            .track(clip.track_id)
+            .and_then(|t| t.duck_under.map(|voice_tid| (voice_tid, t.duck_db)))
+            .map(|(voice_tid, duck_db)| {
+                project
+                    .clips
+                    .iter()
+                    .filter(|c| c.track_id == voice_tid && in_range(c.start, c.end()))
+                    .map(|c| ((c.start - from).max(0.0), (c.end() - from).min(to - from), duck_db))
+                    .filter(|(a, b, _)| b > a)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Automatic equal-power audio crossfade when this audio clip (or its linked video clip)
+        // participates in an incoming or outgoing transition (`Exporter.swift:audioCrossfade`).
+        let mut eff_fade_in = clip.fade_in.min(duration);
+        let mut eff_fade_out = clip.fade_out.min(duration);
+        let mut eff_in_curve = clip.in_curve();
+        let mut eff_out_curve = clip.out_curve();
+        let trans_in_dur = clip
+            .transition_in
+            .map(|t| t.duration)
+            .or_else(|| {
+                let lid = clip.link_id?;
+                project
+                    .clips
+                    .iter()
+                    .find(|v| v.id != clip.id && v.link_id == Some(lid))
+                    .and_then(|v| v.transition_in.map(|t| t.duration))
+            })
+            .unwrap_or(0.0);
+        if trans_in_dur > 0.05 && eff_fade_in < trans_in_dur * 0.5 {
+            eff_fade_in = (trans_in_dur * 0.5).min(duration * 0.5);
+            eff_in_curve = crate::model::FadeCurve::Smooth;
+        }
+        // Check if the abutting next clip on the same track (or its linked video) has a transition_in.
+        let clip_end = clip.end();
+        let next_trans_dur = project
+            .clips
+            .iter()
+            .filter(|other| {
+                other.id != clip.id
+                    && other.track_id == clip.track_id
+                    && (other.start - clip_end).abs() < 0.08
+            })
+            .filter_map(|other| {
+                other.transition_in.map(|t| t.duration).or_else(|| {
+                    let lid = other.link_id?;
+                    project
+                        .clips
+                        .iter()
+                        .find(|v| v.id != other.id && v.link_id == Some(lid))
+                        .and_then(|v| v.transition_in.map(|t| t.duration))
+                })
+            })
+            .fold(0.0_f64, f64::max);
+        if next_trans_dur > 0.05 && eff_fade_out < next_trans_dur * 0.5 {
+            eff_fade_out = (next_trans_dur * 0.5).min(duration * 0.5);
+            eff_out_curve = crate::model::FadeCurve::Smooth;
+        }
         inputs.push(Input {
             path,
             source_start,
             duration,
             speed: clip.speed.max(0.01),
-            gain_db: clip.gain_db,
-            fade_in: clip.fade_in.min(duration),
-            fade_out: clip.fade_out.min(duration),
+            gain_db: clip.gain_db + track_gain,
+            fade_in: eff_fade_in,
+            fade_out: eff_fade_out,
             video: false,
+            is_image: false,
             grade: None,
             levels: None,
             effects: String::new(),
             sound_effects: crate::engine::effects::audio_chain(clip),
+            timeline_offset: (clip.start - from).max(0.0),
+            fade_in_curve: eff_in_curve,
+            fade_out_curve: eff_out_curve,
+            reversed: clip.reversed.unwrap_or(false),
+            freeze: false,
+            src_hdr: false,
+            transform: None,
+            ramp: clip.ramp,
+            duck_intervals,
         });
     }
     let sound_inputs = inputs.len() - picture_inputs;
 
-    // A picture on a track above the bottom one is an input as well, drawn over the base instead of
-    // joined into it. It has to be collected here, with the others: the command line names every
-    // file before the graph is built, and a layer whose input was added afterwards names a file the
-    // command line never opened.
     let mut upper: Vec<(&crate::model::Clip, usize)> = Vec::new();
     for clip in layers.iter().filter(|clip| is_picture(clip)) {
         let Some(asset) = clip.asset_id.and_then(|id| project.asset(id)) else {
@@ -532,7 +863,8 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
         if !path.exists() {
             continue;
         }
-        let (source_start, duration) = clip_within(clip, from, to);
+        let (source_start, duration) = clip_within(project, clip, from, to);
+        let src_hdr = crate::engine::probe::is_hdr(&path);
         upper.push((clip, inputs.len()));
         inputs.push(Input {
             path,
@@ -543,10 +875,20 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
             fade_in: clip.fade_in.min(duration),
             fade_out: clip.fade_out.min(duration),
             video: true,
+            is_image: clip.kind == ClipKind::Image,
             grade: clip.grade.clone(),
             levels: clip.levels,
             effects: crate::engine::effects::video_chain(clip),
             sound_effects: crate::engine::effects::audio_chain(clip),
+            timeline_offset: (clip.start - from).max(0.0),
+            fade_in_curve: clip.in_curve(),
+            fade_out_curve: clip.out_curve(),
+            reversed: clip.reversed.unwrap_or(false),
+            freeze: clip.is_freeze(),
+            src_hdr,
+            transform: clip.transform,
+            ramp: clip.ramp,
+            duck_intervals: Vec::new(),
         });
     }
 
@@ -556,6 +898,7 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
     // Everything else keeps the plain graph, byte for byte.
     let alpha_for = |clip: &crate::model::Clip, overlay: bool| {
         crate::engine::effects::needs_alpha(clip)
+            || clip.drop_shadow.is_some_and(|s| s.on && s.opacity > 1e-4)
             || (overlay && crate::engine::effects::mask_visible(clip))
     };
     let bottom_alpha = pictures.iter().any(|clip| alpha_for(clip, false));
@@ -571,11 +914,18 @@ pub fn plan(project: &Project, settings: &Settings) -> Result<Plan, ExportError>
 
     let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-loglevel".into(), "error".into()];
     for input in &inputs {
-        args.push("-ss".into());
-        args.push(format!("{:.6}", input.source_start.max(0.0)));
-        args.push("-t".into());
-        // The clip plays duration seconds of timeline from duration * speed seconds of source.
-        args.push(format!("{:.6}", (input.duration.max(0.0) * input.speed).max(0.0)));
+        if input.is_image {
+            args.push("-loop".into());
+            args.push("1".into());
+            args.push("-t".into());
+            args.push(format!("{:.6}", input.duration.max(0.05)));
+        } else {
+            args.push("-ss".into());
+            args.push(format!("{:.6}", input.source_start.max(0.0)));
+            args.push("-t".into());
+            // The clip plays duration seconds of timeline from duration * speed seconds of source.
+            args.push(format!("{:.6}", (input.duration.max(0.0) * input.speed).max(0.0)));
+        }
         args.push("-i".into());
         args.push(input.path.to_string_lossy().into_owned());
     }
@@ -610,7 +960,17 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         // incoming clip's transition ramp and the overlays themselves have a plane to work on; an
         // opaque clip's alpha is simply 255 all through.
         let alpha_clip = bottom_alpha;
-        let chain = picture_chain(input, index, clip, &geometry, fps, alpha_clip, project.is_hdr());
+        let chain = picture_chain(
+            input,
+            index,
+            clip,
+            &geometry,
+            width,
+            height,
+            fps,
+            alpha_clip,
+            project.is_hdr(),
+        );
         let label = format!("v{index}");
         let shadow = clip
             .mask
@@ -626,27 +986,34 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         picture_labels.push(label);
     }
     if !picture_labels.is_empty() {
-        if bottom_alpha {
-            // The base is a black canvas and every clip is dropped on it where it starts. That is
-            // what lets a keyed or feathered clip show what is underneath instead of its screen or
-            // its black border; `xfade`, which has no alpha plane to work with at all, gives way to
-            // an alpha ramp on the incoming clip (a cross-fade either way).
+        let has_v1_gaps = {
+            let mut expect = 0.0_f64;
+            let mut gap = false;
+            for index in 0..pictures.len() {
+                let start = inputs[index].timeline_offset;
+                if start > expect + 0.02 {
+                    gap = true;
+                    break;
+                }
+                expect = expect.max(start + inputs[index].duration);
+            }
+            gap
+        };
+        if bottom_alpha || has_v1_gaps {
             graph.push(format!(
                 "color=c=black:s={width}x{height}:r={fps:.6}:d={total:.6}[vb0]",
                 total = to - from
             ));
             let mut acc = "vb0".to_string();
-            let mut cursor = 0.0_f64;
             let mut previous = 0.0_f64;
             for (index, clip) in pictures.iter().enumerate() {
                 let played = inputs[index].duration;
-                // A transition may not eat more than half of either clip.
                 let transition = clip.transition_in.map_or(0.0, |transition| {
                     transition
                         .duration
                         .clamp(0.0, (previous * 0.5).min(played * 0.5))
                 });
-                let start = (cursor - transition).max(0.0);
+                let start = inputs[index].timeline_offset;
                 let end = start + played;
                 let mut placed = picture_labels[index].clone();
                 if transition > 1e-6 {
@@ -663,7 +1030,6 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
                     index + 1
                 ));
                 acc = format!("vb{}", index + 1);
-                cursor = start + played;
                 previous = played;
             }
             graph.push(format!("[{acc}]null[vbase]"));
@@ -735,7 +1101,9 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
         let layer = match clip.kind {
             ClipKind::Text => {
                 let style = &clip.text;
-                let size = (style.size / 1080.0 * f64::from(height)).max(1.0);
+                let tr = clip.transform.unwrap_or_default();
+                let t_scale = if tr.scale > 0.0 { tr.scale } else { 1.0 };
+                let size = (style.size * t_scale / 1080.0 * f64::from(height)).max(1.0);
                 let colour = format!(
                     "0x{:02X}{:02X}{:02X}@{:.3}",
                     (style.color.r * 255.0).round() as u8,
@@ -744,8 +1112,8 @@ crop={width}:{height}:(iw-{width})*{rx:.6}:(ih-{height})*{ry:.6}"
                     style.color.a.clamp(0.0, 1.0)
                 );
                 let (bx, by) = (
-                    style.x.clamp(0.0, 1.0),
-                    style.y.clamp(0.0, 1.0),
+                    (style.x + tr.x).clamp(0.0, 1.0),
+                    (style.y + tr.y).clamp(0.0, 1.0),
                 );
                 let mut draw = format!(
                     "color=c=black@0.0:s={width}x{height}:r={fps:.6}:d={:.6},format=yuva420p,\
@@ -753,7 +1121,7 @@ drawtext=text='{text}':fontfile='{font}':fontsize={size:.2}:fontcolor={colour}:\
 x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                     to - from,
                     text = drawtext_escape(&style.string),
-                    font = default_font(),
+                    font = font_file_for(&style.font_name, style.bold),
                 );
                 if let Some(outline) = style.outline.filter(|outline| outline.on) {
                     draw.push_str(&format!(
@@ -764,15 +1132,36 @@ x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                         (outline.color.b * 255.0) as u8
                     ));
                 }
+                if let Some(sh) = style.shadow.filter(|s| s.on) {
+                    let dist = (sh.distance / 1080.0 * f64::from(height)).round().max(1.0);
+                    draw.push_str(&format!(
+                        ":shadowcolor=0x{:02X}{:02X}{:02X}@{:.3}:shadowx={dist:.0}:shadowy={dist:.0}",
+                        (sh.color.r * 255.0) as u8,
+                        (sh.color.g * 255.0) as u8,
+                        (sh.color.b * 255.0) as u8,
+                        sh.opacity.clamp(0.0, 1.0),
+                    ));
+                }
                 draw
             }
-            ClipKind::Solid => format!(
-                "color=c=0x{:02X}{:02X}{:02X}@1.0:s={width}x{height}:r={fps:.6}:d={:.6}",
-                (clip.color.r * 255.0).round() as u8,
-                (clip.color.g * 255.0).round() as u8,
-                (clip.color.b * 255.0).round() as u8,
-                to - from
-            ),
+            ClipKind::Solid => {
+                let mut solid = format!(
+                    "color=c=0x{:02X}{:02X}{:02X}@{:.3}:s={width}x{height}:r={fps:.6}:d={:.6},format=yuva420p",
+                    (clip.color.r * 255.0).round() as u8,
+                    (clip.color.g * 255.0).round() as u8,
+                    (clip.color.b * 255.0).round() as u8,
+                    clip.color.a.clamp(0.0, 1.0),
+                    to - from
+                );
+                if let Some(t) = clip.transform {
+                    let tf = transform_filter(t, width, height, fps, true);
+                    if !tf.is_empty() {
+                        solid.push(',');
+                        solid.push_str(&tf);
+                    }
+                }
+                solid
+            }
             // A picture on an upper track is drawn over the base where it sits. Its input was
             // collected with the others, before the command line was written.
             _ => {
@@ -793,6 +1182,8 @@ x=(w-text_w)*{bx:.6}:y=(h-text_h)*{by:.6}",
                         "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,\
 pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
                     ),
+                    width,
+                    height,
                     fps,
                     alpha_clip,
                     project.is_hdr(),
@@ -800,7 +1191,12 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
                 let shadow = clip
                     .mask
                     .as_ref()
-                    .and_then(crate::engine::effects::mask_shadow);
+                    .and_then(crate::engine::effects::mask_shadow)
+                    .or_else(|| {
+                        clip.drop_shadow
+                            .filter(|s| s.on && s.opacity > 1e-4)
+                            .map(|s| (s.opacity.clamp(0.0, 1.0), s.blur.max(0.0), s.distance.max(0.0)))
+                    });
                 let placed = match shadow {
                     Some(shadow) if alpha_clip => {
                         graph.push(format!("{chain}[s{index}]"));
@@ -822,8 +1218,19 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
                 continue;
             }
         };
+        let mut layer_chain = layer;
+        let lay_dur = (end - start).max(0.01);
+        if clip.fade_in > 1e-4 {
+            let fi = clip.fade_in.min(lay_dur);
+            layer_chain.push_str(&format!(",fade=t=in:st=0:d={fi:.6}:alpha=1"));
+        }
+        if clip.fade_out > 1e-4 {
+            let fo = clip.fade_out.min(lay_dur);
+            let st = (lay_dur - fo).max(0.0);
+            layer_chain.push_str(&format!(",fade=t=out:st={st:.6}:d={fo:.6}:alpha=1"));
+        }
         graph.push(format!(
-            "{layer},setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
+            "{layer_chain},setpts=PTS-STARTPTS+{start:.6}/TB[{label}]"
         ));
         graph.push(format!(
             "[{top}][{label}]overlay=0:0:eof_action=pass:enable='between(t,{start:.6},{end:.6})'[vtop{index}]"
@@ -852,6 +1259,11 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
                     (track.style.highlight_color.b * 255.0) as u8,
                 ],
                 outline: track.style.outline,
+                outline_colour: [
+                    (track.style.outline_color.r * 255.0) as u8,
+                    (track.style.outline_color.g * 255.0) as u8,
+                    (track.style.outline_color.b * 255.0) as u8,
+                ],
             },
             None => crate::engine::captions::CaptionStyleLike::default(),
         };
@@ -868,17 +1280,27 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
             if transcript.words.is_empty() {
                 continue;
             }
-            let (clip_start, duration) = clip_within(clip, from, to);
-            let clip_end = clip_start + duration;
-            let ass = crate::engine::captions::to_ass_at_speed(
+            let mut blocks = crate::engine::captions::blocks_with_fixes(
                 &transcript.words,
-                clip.start - from,
-                clip.end() - from,
+                project.caption_fixes_for(asset.id),
+                clip.start,
+                clip.end(),
                 clip.source_start,
-                clip.speed.max(0.01),
-                scale,
-                &style,
+                clip.speed,
             );
+            blocks.retain(|block| block.end > from && block.start < to);
+            for block in &mut blocks {
+                block.start = block.start.max(from) - from;
+                block.end = block.end.min(to) - from;
+                for word in &mut block.words {
+                    word.start = word.start.clamp(from, to) - from;
+                    word.end = word.end.clamp(from, to) - from;
+                }
+            }
+            if blocks.is_empty() {
+                continue;
+            }
+            let ass = crate::engine::captions::ass_for_blocks(&blocks, scale, &style);
             let path = settings
                 .path
                 .with_extension(format!("captions{index}.ass"));
@@ -909,26 +1331,103 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         let tempo = atempo_chain(input.speed);
         // tempo drops about 15 ms at its tail each time it is used (SoundTouch's flush), so the
         // chain is padded back to the exact length before it is trimmed.
-        let chain = format!(
-            "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-volume={:.3}dB,{tempo}apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS[a{index}]",
-            input.gain_db,
-            input.duration,
-            input.duration
-        );
+        let mut extras = String::new();
+        if input.reversed {
+            extras.push_str(",areverse");
+        }
+        if !input.sound_effects.is_empty() {
+            extras.push(',');
+            extras.push_str(&input.sound_effects);
+        }
+        if input.fade_in > 1e-4 {
+            extras.push_str(&format!(
+                ",afade=t=in:st=0:d={:.6}:curve={}",
+                input.fade_in,
+                afade_curve(input.fade_in_curve)
+            ));
+        }
+        if input.fade_out > 1e-4 {
+            let fade_out_start = (input.duration - input.fade_out).max(0.0);
+            extras.push_str(&format!(
+                ",afade=t=out:st={fade_out_start:.6}:d={:.6}:curve={}",
+                input.fade_out,
+                afade_curve(input.fade_out_curve)
+            ));
+        }
+        if input.timeline_offset > 1e-4 {
+            let delay_ms = (input.timeline_offset * 1000.0).round() as u64;
+            extras.push_str(&format!(",adelay={delay_ms}|{delay_ms}"));
+        }
+        // Track auto-ducking under speech track (`MD-038` / `EN-046`).
+        for &(ds, de, duck_db) in &input.duck_intervals {
+            extras.push_str(&format!(
+                ",volume=volume={duck_db:.2}dB:enable='between(t,{ds:.4},{de:.4})'"
+            ));
+        }
+        let chain = if let Some(ramp) = input.ramp {
+            let shifted = crate::model::SpeedRamp {
+                in_from: (ramp.in_from - input.source_start).max(0.0),
+                in_to: (ramp.in_to - input.source_start).max(0.0),
+                out_from: (ramp.out_from - input.source_start).max(0.0),
+                out_to: (ramp.out_to - input.source_start).max(0.0),
+                ..ramp
+            };
+            let footage = (input.duration * input.speed).max(0.05);
+            let segs = crate::engine::ramp::segments(&shifted, input.speed, 0.0, footage);
+            if segs.len() > 1 {
+                let fan: String = (0..segs.len()).map(|i| format!("[ra{index}_{i}]")).collect();
+                let mut sub = vec![format!(
+                    "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.3}dB,asplit={}{fan}",
+                    input.gain_db,
+                    segs.len()
+                )];
+                for (i, seg) in segs.iter().enumerate() {
+                    let tp = atempo_chain(seg.speed);
+                    let tl = seg.timeline_len().max(0.001);
+                    sub.push(format!(
+                        "[ra{index}_{i}]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS,{tp}apad=whole_dur={tl:.6},atrim=0:{tl:.6},asetpts=PTS-STARTPTS[ras{index}_{i}]",
+                        seg.source_start, seg.source_end
+                    ));
+                }
+                let joined: String = (0..segs.len()).map(|i| format!("[ras{index}_{i}]")).collect();
+                sub.push(format!(
+                    "{joined}concat=n={}:v=0:a=1,apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS{extras}[a{index}]",
+                    segs.len(),
+                    input.duration,
+                    input.duration
+                ));
+                sub.join(";")
+            } else {
+                format!(
+                    "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+volume={:.3}dB,{tempo}apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS{extras}[a{index}]",
+                    input.gain_db,
+                    input.duration,
+                    input.duration
+                )
+            }
+        } else {
+            format!(
+                "[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+volume={:.3}dB,{tempo}apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS{extras}[a{index}]",
+                input.gain_db,
+                input.duration,
+                input.duration
+            )
+        };
         graph.push(chain);
         sound_labels.push(format!("a{index}"));
     }
     if settings.include_audio && !sound_labels.is_empty() {
         if sound_labels.len() == 1 {
-            graph.push(format!("[{}]anull[mix]", sound_labels[0]));
+            graph.push(format!("[{}]alimiter=limit=0.95[mix]", sound_labels[0]));
         } else {
             let mixed: String = sound_labels
                 .iter()
                 .map(|label| format!("[{label}]"))
                 .collect();
             graph.push(format!(
-                "{mixed}amix=inputs={}:duration=longest:dropout_transition=0,alimiter=limit=0.95[mix]",
+                "{mixed}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95[mix]",
                 sound_labels.len()
             ));
         }
@@ -970,10 +1469,28 @@ volume={:.3}dB,{tempo}apad=whole_dur={:.6},atrim=0:{:.6},asetpts=PTS-STARTPTS[a{
         args.push("-bufsize".into());
         args.push((video_bitrate * 3).to_string());
         args.push("-pix_fmt".into());
-        args.push("yuv420p".into());
-        if settings.codec == Codec::H264 {
+        if project.is_hdr() && settings.codec == Codec::Hevc {
+            args.push("yuv420p10le".into());
             args.push("-profile:v".into());
-            args.push("high".into());
+            args.push("main10".into());
+            args.push("-color_primaries".into());
+            args.push("bt2020".into());
+            args.push("-color_trc".into());
+            args.push("arib-std-b67".into());
+            args.push("-colorspace".into());
+            args.push("bt2020nc".into());
+        } else {
+            args.push("yuv420p".into());
+            if settings.codec == Codec::H264 {
+                args.push("-profile:v".into());
+                args.push("high".into());
+            }
+            args.push("-color_primaries".into());
+            args.push("bt709".into());
+            args.push("-color_trc".into());
+            args.push("bt709".into());
+            args.push("-colorspace".into());
+            args.push("bt709".into());
         }
     }
     if settings.include_audio && !sound_labels.is_empty() {
@@ -1040,6 +1557,102 @@ pub fn measure_loudness(path: &Path) -> Result<Loudness, ExportError> {
     parse_ebur128(&text).ok_or_else(|| ExportError::Rejected("no loudness summary".into()))
 }
 
+/// Runs Pass 1 of EBU R128 linear loudness normalization when the filtergraph contains a
+/// `[mix]loudnorm=I=<target>:TP=-1.5:LRA=11[a]` node, returning updated Pass-2 args with
+/// `measured_I / measured_TP / measured_LRA / measured_thresh / offset / linear=true`.
+/// Falls back cleanly to the original 1-pass args if cancelled or if the audio is silent.
+fn refine_two_pass_loudnorm(
+    args: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<String> {
+    use std::sync::atomic::Ordering;
+    if cancel.load(Ordering::Acquire) {
+        return args.to_vec();
+    }
+    let Some(fc_pos) = args.iter().position(|a| a == "-filter_complex") else {
+        return args.to_vec();
+    };
+    let Some(graph) = args.get(fc_pos + 1) else {
+        return args.to_vec();
+    };
+    let Some(ln_start) = graph.find("[mix]loudnorm=I=") else {
+        return args.to_vec();
+    };
+    let Some(ln_rel_end) = graph[ln_start..].find("[a]") else {
+        return args.to_vec();
+    };
+    let ln_end = ln_start + ln_rel_end + 3;
+    let orig_node = &graph[ln_start..ln_end];
+    let pass1_node = format!(
+        "{}:print_format=json[a]",
+        &orig_node[..orig_node.len() - 3]
+    );
+    let pass1_graph = format!(
+        "{}{}{}",
+        &graph[..ln_start],
+        pass1_node,
+        &graph[ln_end..]
+    );
+
+    // Collect only the `-y` / input arguments up to `-filter_complex`, plus pass1 graph + null sink.
+    let mut pass1_args: Vec<String> = args[..fc_pos].to_vec();
+    pass1_args.push("-filter_complex".into());
+    pass1_args.push(pass1_graph);
+    pass1_args.push("-map".into());
+    pass1_args.push("[a]".into());
+    pass1_args.push("-vn".into());
+    pass1_args.push("-f".into());
+    pass1_args.push("null".into());
+    pass1_args.push("-".into());
+
+    let Ok(output) = Command::new(ffmpeg())
+        .args(&pass1_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return args.to_vec();
+    };
+    if !output.status.success() || cancel.load(Ordering::Acquire) {
+        return args.to_vec();
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let Some(j_start) = stderr.rfind('{') else {
+        return args.to_vec();
+    };
+    let Some(j_rel_end) = stderr[j_start..].find('}') else {
+        return args.to_vec();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stderr[j_start..=j_start + j_rel_end])
+    else {
+        return args.to_vec();
+    };
+    let parse_f = |k: &str| -> Option<f64> {
+        let f = match val.get(k)? {
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+            serde_json::Value::Number(n) => n.as_f64()?,
+            _ => return None,
+        };
+        f.is_finite().then_some(f)
+    };
+    let (Some(mi), Some(mtp), Some(mlra), Some(mth), Some(off)) = (
+        parse_f("input_i"),
+        parse_f("input_tp"),
+        parse_f("input_lra"),
+        parse_f("input_thresh"),
+        parse_f("target_offset"),
+    ) else {
+        return args.to_vec();
+    };
+    let pass2_node = format!(
+        "{}:measured_I={mi:.2}:measured_TP={mtp:.2}:measured_LRA={mlra:.2}:measured_thresh={mth:.2}:offset={off:.2}:linear=true[a]",
+        &orig_node[..orig_node.len() - 3]
+    );
+    let mut out = args.to_vec();
+    out[fc_pos + 1] = format!("{}{}{}", &graph[..ln_start], pass2_node, &graph[ln_end..]);
+    out
+}
+
 /// Reads the `Summary:` block `ebur128` prints at the end of its log.
 fn parse_ebur128(text: &str) -> Option<Loudness> {
     let mut lufs = None;
@@ -1084,13 +1697,25 @@ pub fn run_cancellable(
         std::fs::write(path, contents)
             .map_err(|error| ExportError::Unavailable(error.to_string()))?;
     }
-    let mut child = Command::new(ffmpeg())
-        .args(&plan.args)
+    let cleanup_aux = |files: &[(PathBuf, String)]| {
+        for (path, _) in files {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    let effective_args = refine_two_pass_loudnorm(&plan.args, cancel);
+    let mut child = match Command::new(ffmpeg())
+        .args(&effective_args)
         .args(["-progress", "pipe:1", "-nostats"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+    {
+        Ok(c) => c,
+        Err(error) => {
+            cleanup_aux(&plan.aux_files);
+            return Err(ExportError::Unavailable(error.to_string()));
+        }
+    };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1102,6 +1727,7 @@ pub fn run_cancellable(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&plan.output);
+                cleanup_aux(&plan.aux_files);
                 return Err(ExportError::Rejected("cancelled".to_owned()));
             }
             if let Some(rest) = line.strip_prefix("out_time_ms=") {
@@ -1121,6 +1747,7 @@ pub fn run_cancellable(
     let status = child
         .wait()
         .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+    cleanup_aux(&plan.aux_files);
     if status.success() {
         on_progress(1.0);
         return Ok(());
@@ -1152,14 +1779,33 @@ pub fn enable_nvenc(plan: &mut Plan) {
     }
 }
 
-/// Exports the timeline's mixed audio track to a 48 kHz 16-bit stereo WAV file.
+/// Exports the timeline's mixed audio track to a 48 kHz 24-bit stereo WAV file.
 pub fn export_wav(project: &Project, output: &Path) -> Result<(), ExportError> {
-    let settings = Settings::for_project(project, output);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    export_wav_cancellable(project, output, None, None, &cancel, |_| {})
+}
+
+/// Cancellable 48 kHz 24-bit stereo WAV export supporting In/Out range, loudness target, and progress.
+pub fn export_wav_cancellable(
+    project: &Project,
+    output: &Path,
+    range: Option<(f64, f64)>,
+    loudness: Option<f64>,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: impl FnMut(f64),
+) -> Result<(), ExportError> {
+    let mut settings = Settings::for_project(project, output);
+    settings.range = range;
+    settings.loudness = loudness;
+    settings.captions = false;
     let mut plan = plan(project, &settings)?;
     let audio_map = plan
         .args
         .windows(2)
-        .find(|w| w[0] == "-map" && (w[1] == "[aout]" || w[1].ends_with(":a") || w[1].ends_with(":a]")))
+        .find(|w| {
+            w[0] == "-map"
+                && (w[1] == "[a]" || w[1] == "[aout]" || w[1].ends_with(":a") || w[1].ends_with(":a]"))
+        })
         .map(|w| w[1].clone())
         .ok_or_else(|| ExportError::Rejected("project has no audible audio track".to_owned()))?;
     if let Some(pos) = plan.args.iter().position(|a| a == "-map") {
@@ -1169,7 +1815,7 @@ pub fn export_wav(project: &Project, output: &Path) -> Result<(), ExportError> {
             audio_map,
             "-vn".to_owned(),
             "-acodec".to_owned(),
-            "pcm_s16le".to_owned(),
+            "pcm_s24le".to_owned(),
             "-ar".to_owned(),
             "48000".to_owned(),
             "-ac".to_owned(),
@@ -1179,7 +1825,7 @@ pub fn export_wav(project: &Project, output: &Path) -> Result<(), ExportError> {
         ]);
         plan.args = keep;
     }
-    run(&plan, |_| {})
+    run_cancellable(&plan, cancel, on_progress)
 }
 
 #[cfg(test)]
@@ -1248,6 +1894,41 @@ mod tests {
         let settings = Settings::for_project(&project, "out.mp4");
         // The path in the fixture does not exist, so planning refuses it.
         assert!(matches!(plan(&project, &settings), Err(ExportError::Missing(_))));
+    }
+
+    #[test]
+    fn the_export_uses_the_saved_caption_correction() {
+        let (mut project, _) = project_with_one_shot();
+        let fixture = std::env::temp_dir().join(format!("caption-edits-{}.mp4", Uuid::new()));
+        std::fs::write(&fixture, []).unwrap(); // Planning checks existence only.
+        project.assets[0].path = fixture.to_string_lossy().into_owned();
+        project.clips[1].captioned = Some(true);
+        let transcript = crate::engine::transcribe::Transcript {
+            language: "en".to_owned(),
+            words: vec![crate::engine::transcribe::Word {
+                start: 0.0,
+                end: 0.5,
+                text: "misheard".to_owned(),
+            }],
+        };
+        crate::engine::transcribe::save_cached(&fixture, &transcript).unwrap();
+        project.caption_fixes = Some(vec![(
+            project.assets[0].id,
+            vec![crate::model::project::CaptionFix {
+                start: 0.0,
+                text: "corrected".to_owned(),
+                merged: None,
+            }],
+        )]);
+        let mut settings = Settings::for_project(&project, "out.mp4");
+        settings.captions = true;
+        let result = plan(&project, &settings);
+        std::fs::remove_file(crate::engine::transcribe::cache_path(&fixture)).unwrap();
+        std::fs::remove_file(fixture).unwrap();
+        let plan = result.unwrap();
+        let (_, subtitles) = &plan.aux_files[0];
+        assert!(subtitles.contains("corrected"), "{subtitles}");
+        assert!(!subtitles.contains("misheard"), "{subtitles}");
     }
 
     #[test]

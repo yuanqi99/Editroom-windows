@@ -1872,9 +1872,39 @@ fn history_step(session: &mut EditorSession, redo: bool) -> Result<CallToolResul
 // ---------------------------------------------------------------------------------------------
 // Reading, the two ways §8.4 names it
 
-/// `list_media`: the library, with the folder each file came in and the analysis fields §8.4 lists.
-/// This build neither tags scenes nor transcribes speech, so those fields are there and empty rather
-/// than invented (`MCPTools.swift:150`).
+fn notes_file_for(path: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("Editroom").join("Notes");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    Some(dir.join(format!("{:016x}.json", h.finish())))
+}
+
+fn load_disk_notes(path: &str) -> Vec<(f64, String)> {
+    let Some(file) = notes_file_for(path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_disk_notes(path: &str, notes: &[(f64, String)]) {
+    if let Some(file) = notes_file_for(path)
+        && let Ok(json) = serde_json::to_string_pretty(notes)
+    {
+        let _ = std::fs::write(file, json);
+    }
+}
+
+/// `list_media`: returns the library with real cached visual SceneTags, speech transcripts, and
+/// persistent MediaNotes (`MCPTools.swift:150`).
 fn list_media(session: &EditorSession) -> CallToolResult {
     let project = &session.project;
     let rows: Vec<Value> = project
@@ -1883,19 +1913,40 @@ fn list_media(session: &EditorSession) -> CallToolResult {
         .map(|asset| {
             let mut row = asset_json(project, asset);
             row["folder"] = json!(folder_label(&asset.path));
-            // What an agent noticed about this file, if it said so in this session.
-            row["notes"] = match session.notes.get(&asset.id) {
-                Some(notes) => json!(
-                    notes
+            let file_path = PathBuf::from(asset.url());
+            let merged_notes: Vec<(f64, String)> = match session.notes.get(&asset.id) {
+                Some(in_mem) if !in_mem.is_empty() => in_mem.clone(),
+                _ => load_disk_notes(asset.url()),
+            };
+            row["notes"] = if merged_notes.is_empty() {
+                Value::Null
+            } else {
+                json!(
+                    merged_notes
                         .iter()
                         .map(|(at, text)| json!({ "time": round3(*at), "text": text }))
                         .collect::<Vec<Value>>()
-                ),
-                None => Value::Null,
+                )
             };
-            row["shows"] = json!([]);
-            row["speech"] = Value::Null;
-            row["says"] = Value::Null;
+            let tags = engine::scene_tags::load_cached(&file_path).unwrap_or_default();
+            row["shows"] = json!(tags);
+            if let Some(tr) = engine::transcribe::load_cached(&file_path) {
+                let preview: String = tr
+                    .words
+                    .iter()
+                    .take(40)
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                row["speech"] = json!({
+                    "language": tr.language,
+                    "words": tr.words.len(),
+                });
+                row["says"] = json!(preview);
+            } else {
+                row["speech"] = Value::Null;
+                row["says"] = Value::Null;
+            }
             row
         })
         .collect();
@@ -1911,41 +1962,161 @@ fn folder_label(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `get_frame`: one picture of the cut at a time, written to a PNG and handed back as well.
-/// §8.4's macOS version renders the composition; this build decodes the frame of the file that is
-/// on screen, so a grade, a transform or a title laid over it is not in the picture — and the answer
-/// says which clip it came from, so an agent can tell.
+/// `get_frame`: renders a graded, effects-applied, multi-track composited PNG frame of the
+/// timeline at `time` (supporting Video, Image, and Solid layers with grades, LUTs, masks,
+/// green screen, and transforms) and returns both the saved file path and inline base64 PNG.
 fn get_frame(session: &EditorSession, args: &Value) -> Result<CallToolResult, String> {
     let project = &session.project;
     if project.clips.is_empty() {
         return Err("The timeline is empty.".to_owned());
     }
     let time = project.snap_frame(number(args, &["time"]).unwrap_or_else(|| session.clock.time()).max(0.0));
-    let Some(clip) = retime::picture_at(project, time) else {
+
+    // Collect all visible Video / Image / Solid layers active at `time`, sorted bottom-to-top.
+    let mut active_layers: Vec<(&crate::model::Clip, usize)> = Vec::new();
+    for clip in &project.clips {
+        if !matches!(clip.kind, ClipKind::Video | ClipKind::Image | ClipKind::Solid) {
+            continue;
+        }
+        if time < clip.start || time >= clip.end() {
+            continue;
+        }
+        let Some(rank) = project
+            .video_tracks
+            .iter()
+            .position(|t| t.id == clip.track_id)
+        else {
+            continue;
+        };
+        if project.video_tracks[rank].hidden {
+            continue;
+        }
+        active_layers.push((clip, rank));
+    }
+    active_layers.sort_by_key(|&(_, rank)| rank);
+
+    let Some(&(primary_clip, _)) = active_layers.last() else {
         return Err(format!(
             "Nothing is on screen at {}s; the cut runs to {}s.",
             round3(time),
             round3(project.duration())
         ));
     };
-    let asset = clip
-        .asset_id
-        .and_then(|id| project.asset(id))
-        .ok_or_else(|| format!("The clip at {}s has no file behind it.", round3(time)))?;
-    let path = PathBuf::from(asset.url());
-    if !path.is_file() {
-        return Err(format!(
-            "{} isn't where the project says: {}",
-            asset.name,
-            path.display()
-        ));
+
+    let vf_for_clip = |clip: &crate::model::Clip, path: &Path| -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let src_hdr = crate::engine::probe::is_hdr_cached(path);
+        let g = crate::engine::grade::picture_chain(
+            clip.grade.as_ref(),
+            clip.levels.as_ref(),
+            src_hdr,
+            false,
+        );
+        if !g.is_empty() {
+            parts.push(g);
+        }
+        let e = crate::engine::effects::video_chain(clip);
+        if !e.is_empty() {
+            parts.push(e);
+        }
+        parts.join(",")
+    };
+
+    let mut composite: Option<crate::engine::Rgba> = None;
+    let mut primary_asset_name = String::new();
+    let mut primary_source = 0.0_f64;
+
+    for (idx, (clip, _)) in active_layers.iter().enumerate() {
+        let is_top = idx + 1 == active_layers.len();
+        let layer_rgba: crate::engine::Rgba = if clip.kind == ClipKind::Solid {
+            let (cw, ch) = composite
+                .as_ref()
+                .map(|b| (b.width, b.height))
+                .unwrap_or_else(|| {
+                    crate::engine::fit(
+                        project.width.max(1) as u32,
+                        project.height.max(1) as u32,
+                        1280,
+                        1280,
+                    )
+                });
+            let c = clip.color;
+            let px = [
+                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            let mut pixels = vec![0u8; (cw * ch * 4) as usize];
+            for chunk in pixels.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+            if is_top {
+                primary_asset_name = "Solid".to_owned();
+            }
+            crate::engine::Rgba { width: cw, height: ch, pixels }
+        } else {
+            let asset = clip
+                .asset_id
+                .and_then(|id| project.asset(id))
+                .ok_or_else(|| format!("The clip at {}s has no file behind it.", round3(time)))?;
+            let path = PathBuf::from(asset.url());
+            if !path.is_file() {
+                return Err(format!(
+                    "{} isn't where the project says: {}",
+                    asset.name,
+                    path.display()
+                ));
+            }
+            let source = retime::frame_source_time(project, clip, time);
+            if is_top {
+                primary_asset_name = asset.name.clone();
+                primary_source = source;
+            }
+            let vf = vf_for_clip(clip, &path);
+            let pic = crate::engine::frame::frame_at_filtered(
+                &path,
+                source,
+                1280,
+                1280,
+                (!vf.is_empty()).then_some(vf.as_str()),
+            )
+            .map_err(|error| format!("Couldn't render a frame at {}s: {error}", round3(time)))?;
+            if pic.is_empty() {
+                return Err(format!("The frame at {}s came back empty.", round3(time)));
+            }
+            pic
+        };
+
+        let (scale, off_x, off_y) = clip
+            .transform
+            .map(|t| t.at((time - clip.start).max(0.0)))
+            .unwrap_or((1.0, 0.0, 0.0));
+
+        match composite.as_mut() {
+            None => {
+                if (scale - 1.0).abs() < 1e-4 && off_x.abs() < 1e-4 && off_y.abs() < 1e-4 {
+                    composite = Some(layer_rgba);
+                } else {
+                    let mut bg = crate::engine::Rgba {
+                        width: layer_rgba.width,
+                        height: layer_rgba.height,
+                        pixels: vec![0u8; (layer_rgba.width * layer_rgba.height * 4) as usize],
+                    };
+                    for p in bg.pixels.chunks_exact_mut(4) {
+                        p[3] = 255;
+                    }
+                    blend_rgba_layer(&mut bg, &layer_rgba, scale as f32, off_x as f32, off_y as f32);
+                    composite = Some(bg);
+                }
+            }
+            Some(bg) => {
+                blend_rgba_layer(bg, &layer_rgba, scale as f32, off_x as f32, off_y as f32);
+            }
+        }
     }
-    let source = retime::frame_source_time(project, clip, time);
-    let picture = engine::frame_at(&path, source, 1280, 1280)
-        .map_err(|error| format!("Couldn't render a frame at {}s: {error}", round3(time)))?;
-    if picture.is_empty() {
-        return Err(format!("The frame at {}s came back empty.", round3(time)));
-    }
+
+    let picture = composite.ok_or_else(|| format!("The frame at {}s came back empty.", round3(time)))?;
     let png = retime::png_bytes(picture.width, picture.height, &picture.pixels);
     let wanted = text_arg(args, &["path"]).map(PathBuf::from);
     let file = wanted.unwrap_or_else(|| {
@@ -1967,9 +2138,11 @@ fn get_frame(session: &EditorSession, args: &Value) -> Result<CallToolResult, St
         "width": picture.width,
         "height": picture.height,
         "bytes": png.len(),
-        "clip_id": clip.id.to_string(),
-        "asset": asset.name,
-        "source_time": round3(source),
+        "clip_id": primary_clip.id.to_string(),
+        "asset": primary_asset_name,
+        "source_time": round3(primary_source),
+        "layers": active_layers.len(),
+        "composited": true,
     });
     let mut answer = CallToolResult::json(&body);
     // The picture itself too, so a client that can show an image does not have to open the file.
@@ -1980,6 +2153,59 @@ fn get_frame(session: &EditorSession, args: &Value) -> Result<CallToolResult, St
         });
     }
     Ok(answer)
+}
+
+/// Pure-Rust Porter-Duff `source-over` RGBA layer compositor with scale & normalized offset.
+fn blend_rgba_layer(
+    bg: &mut crate::engine::Rgba,
+    fg: &crate::engine::Rgba,
+    scale: f32,
+    off_x: f32,
+    off_y: f32,
+) {
+    let bw = bg.width as i32;
+    let bh = bg.height as i32;
+    let fw = fg.width as i32;
+    let fh = fg.height as i32;
+    if bw <= 0 || bh <= 0 || fw <= 0 || fh <= 0 {
+        return;
+    }
+    let s = scale.clamp(0.05, 10.0);
+    let draw_w = (bw as f32) * s;
+    let draw_h = (bh as f32) * s;
+    let x0 = ((bw as f32 - draw_w) * 0.5 + off_x * bw as f32).round() as i32;
+    let y0 = ((bh as f32 - draw_h) * 0.5 + off_y * bh as f32).round() as i32;
+    let y_start = y0.max(0);
+    let y_end = (y0 + draw_h.round() as i32).min(bh);
+    let x_start = x0.max(0);
+    let x_end = (x0 + draw_w.round() as i32).min(bw);
+    for dy in y_start..y_end {
+        let sy = ((((dy - y0) as f32) / draw_h.max(1.0)) * fh as f32)
+            .floor()
+            .clamp(0.0, (fh - 1) as f32) as usize;
+        for dx in x_start..x_end {
+            let sx = ((((dx - x0) as f32) / draw_w.max(1.0)) * fw as f32)
+                .floor()
+                .clamp(0.0, (fw - 1) as f32) as usize;
+            let fi = (sy * fg.width as usize + sx) * 4;
+            let bi = (dy as usize * bg.width as usize + dx as usize) * 4;
+            let fa = fg.pixels[fi + 3] as u32;
+            if fa == 0 {
+                continue;
+            }
+            if fa == 255 {
+                bg.pixels[bi..bi + 4].copy_from_slice(&fg.pixels[fi..fi + 4]);
+            } else {
+                let inv = 255 - fa;
+                for c in 0..3 {
+                    bg.pixels[bi + c] =
+                        ((fg.pixels[fi + c] as u32 * fa + bg.pixels[bi + c] as u32 * inv + 127)
+                            / 255) as u8;
+                }
+                bg.pixels[bi + 3] = (fa + (bg.pixels[bi + 3] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3761,7 +3987,30 @@ fn search_media(session: &EditorSession, args: &Value) -> Result<CallToolResult,
         if query.is_empty() {
             return true;
         }
-        let hay = format!("{}\n{}", asset.name, asset.path).to_lowercase();
+        let file_path = PathBuf::from(asset.url());
+        let tags = engine::scene_tags::load_cached(&file_path)
+            .unwrap_or_default()
+            .join(" ");
+        let transcript = engine::transcribe::load_cached(&file_path)
+            .map(|tr| {
+                tr.words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let notes_text: String = session
+            .notes
+            .get(&asset.id)
+            .cloned()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| load_disk_notes(asset.url()))
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let hay = format!("{}\n{}\n{}\n{}\n{}", asset.name, asset.path, tags, transcript, notes_text).to_lowercase();
         // The whole phrase where it is one, and otherwise every word of it: "demo speech" finds
         // "demo-captions/speech.mp4" without needing the hyphen.
         hay.contains(&query) || terms.iter().all(|term| hay.contains(term))
@@ -3822,11 +4071,21 @@ fn look_at_media(session: &EditorSession, args: &Value) -> Result<CallToolResult
         };
     }
     times.truncate(12);
+    let use_sheet = times.len() > 1
+        && get(args, &["contact_sheet", "sheet"])
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let tile_max = if use_sheet {
+        size.min(480)
+    } else {
+        size
+    };
     let mut rows: Vec<Value> = Vec::new();
+    let mut decoded: Vec<(f64, crate::engine::Rgba)> = Vec::new();
     let mut pictures: Vec<Content> = Vec::new();
     for time in times {
         let time = inside(length, time);
-        let picture = engine::frame_at(&path, time, size, size).map_err(|error| {
+        let picture = engine::frame_at(&path, time, tile_max, tile_max).map_err(|error| {
             format!("Couldn't decode {name} at {:.3}s: {error}", round3(time))
         })?;
         if picture.is_empty() {
@@ -3835,20 +4094,52 @@ fn look_at_media(session: &EditorSession, args: &Value) -> Result<CallToolResult
                 round3(time)
             ));
         }
-        let png = retime::png_bytes(picture.width, picture.height, &picture.pixels);
-        rows.push(json!({
-            "time": round3(time),
-            "width": picture.width,
-            "height": picture.height,
-            "bytes": png.len(),
-        }));
-        // The pictures follow the document in the order of its `frames`, so a client can pair them.
+        if use_sheet {
+            rows.push(json!({
+                "time": round3(time),
+                "width": picture.width,
+                "height": picture.height,
+            }));
+            decoded.push((time, picture));
+        } else {
+            let png = retime::png_bytes(picture.width, picture.height, &picture.pixels);
+            rows.push(json!({
+                "time": round3(time),
+                "width": picture.width,
+                "height": picture.height,
+                "bytes": png.len(),
+            }));
+            if png.len() <= 4 << 20 {
+                pictures.push(Content::Image {
+                    data: retime::base64(&png),
+                    mime_type: "image/png".to_owned(),
+                });
+            }
+        }
+    }
+    if use_sheet && !decoded.is_empty() {
+        let (sheet, cols, grid_rows) = build_contact_sheet(&decoded);
+        let png = retime::png_bytes(sheet.width, sheet.height, &sheet.pixels);
         if png.len() <= 4 << 20 {
             pictures.push(Content::Image {
                 data: retime::base64(&png),
                 mime_type: "image/png".to_owned(),
             });
         }
+        let mut answer = CallToolResult::json(&json!({
+            "asset_id": asset_id.to_string(),
+            "asset": name,
+            "path": path.display().to_string(),
+            "size": tile_max,
+            "contact_sheet": true,
+            "grid": [cols, grid_rows],
+            "sheet_width": sheet.width,
+            "sheet_height": sheet.height,
+            "frames": rows,
+            "count": rows.len(),
+        }));
+        answer.content.extend(pictures);
+        return Ok(answer);
     }
     let mut answer = CallToolResult::json(&json!({
         "asset_id": asset_id.to_string(),
@@ -3860,6 +4151,103 @@ fn look_at_media(session: &EditorSession, args: &Value) -> Result<CallToolResult
     }));
     answer.content.extend(pictures);
     Ok(answer)
+}
+
+/// Stitches decoded media frames into a single tiled Contact Sheet RGBA image with dark gutters
+/// and crisp burned-in timestamp pills (`MM:SS`) in the top-left of every tile (`ContactSheet.swift`).
+fn build_contact_sheet(frames: &[(f64, crate::engine::Rgba)]) -> (crate::engine::Rgba, usize, usize) {
+    let count = frames.len().max(1);
+    let cols = (count as f32).sqrt().ceil() as usize;
+    let cols = cols.clamp(2, 4).min(count);
+    let rows = count.div_ceil(cols);
+    let tile_w = frames.iter().map(|(_, f)| f.width).max().unwrap_or(160);
+    let tile_h = frames.iter().map(|(_, f)| f.height).max().unwrap_or(90);
+    let pad = 6u32;
+    let sheet_w = cols as u32 * tile_w + (cols as u32 + 1) * pad;
+    let sheet_h = rows as u32 * tile_h + (rows as u32 + 1) * pad;
+    let mut pixels = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+    for px in pixels.chunks_exact_mut(4) {
+        px.copy_from_slice(&[18, 18, 22, 255]);
+    }
+    for (idx, (t, img)) in frames.iter().enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let ox = pad + col * (tile_w + pad) + (tile_w.saturating_sub(img.width)) / 2;
+        let oy = pad + row * (tile_h + pad) + (tile_h.saturating_sub(img.height)) / 2;
+        for y in 0..img.height {
+            let src_row = (y * img.width * 4) as usize;
+            let dst_row = (((oy + y) * sheet_w + ox) * 4) as usize;
+            let len = (img.width * 4) as usize;
+            pixels[dst_row..dst_row + len].copy_from_slice(&img.pixels[src_row..src_row + len]);
+        }
+        let secs = t.max(0.0).round() as i64;
+        let label = format!("{:02}:{:02}", secs / 60, secs % 60);
+        burn_timestamp_pill(&mut pixels, sheet_w, sheet_h, ox + 6, oy + 6, &label);
+    }
+    (
+        crate::engine::Rgba {
+            width: sheet_w,
+            height: sheet_h,
+            pixels,
+        },
+        cols,
+        rows,
+    )
+}
+
+/// Draws a tiny crisp 3×5 pixel-font timestamp pill (`MM:SS`) onto an RGBA buffer.
+fn burn_timestamp_pill(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, text: &str) {
+    let scale = 2u32;
+    let glyph_w = 4 * scale;
+    let pill_w = text.len() as u32 * glyph_w + 8;
+    let pill_h = 5 * scale + 6;
+    for py in y..(y + pill_h).min(h) {
+        for px in x..(x + pill_w).min(w) {
+            let i = ((py * w + px) * 4) as usize;
+            buf[i] = ((buf[i] as u32 * 70) / 255) as u8;
+            buf[i + 1] = ((buf[i + 1] as u32 * 70) / 255) as u8;
+            buf[i + 2] = ((buf[i + 2] as u32 * 70) / 255) as u8;
+            buf[i + 3] = 255;
+        }
+    }
+    let glyph_rows = |ch: char| -> [u8; 5] {
+        match ch {
+            '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+            '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+            '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+            '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+            '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+            '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+            '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+            '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+            ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+            _ => [0; 5],
+        }
+    };
+    let mut cx = x + 4;
+    let cy = y + 3;
+    for ch in text.chars() {
+        let rows = glyph_rows(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..3u32 {
+                if (bits >> (2 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cx + rx * scale + sx;
+                            let py = cy + ry as u32 * scale + sy;
+                            if px < w && py < h {
+                                let i = ((py * w + px) * 4) as usize;
+                                buf[i..i + 4].copy_from_slice(&[245, 245, 248, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += glyph_w;
+    }
 }
 
 /// `analyze_media`: what one file is, measured — and how much is said in it, when someone has
@@ -3883,6 +4271,12 @@ fn analyze_media(session: &EditorSession, args: &Value) -> Result<CallToolResult
     let info = engine::probe(&path).map_err(|error| error.to_string())?;
     let size_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let heard = engine::transcribe::load_cached(&path);
+    let tags = engine::scene_tags::load_cached(&path).unwrap_or_default();
+    let beat_info = if info.has_audio && info.duration >= 3.0 {
+        engine::beats::detect_from_file(&path, info.duration)
+    } else {
+        None
+    };
     let mut body = json!({
         "asset_id": asset_id.map(|id| id.to_string()),
         "name": if name.is_empty() { info.name.clone() } else { name },
@@ -3894,9 +4288,16 @@ fn analyze_media(session: &EditorSession, args: &Value) -> Result<CallToolResult
         "fps": round3(info.fps),
         "has_audio": info.has_audio,
         "size_bytes": size_bytes,
+        "shows": tags,
         "transcript": heard.as_ref().map(|transcript| json!({
             "language": transcript.language,
             "words": transcript.words.len(),
+        })),
+        "beats": beat_info.as_ref().map(|b| json!({
+            "bpm": (b.bpm * 10.0).round() / 10.0,
+            "beat_length": round3(60.0 / b.bpm.max(1.0)),
+            "beat_count": b.beats.len(),
+            "bar_starts": b.beats.iter().step_by(4).take(64).map(|t| round3(*t)).collect::<Vec<_>>(),
         })),
     });
     if heard.is_none() && info.has_audio {
@@ -3917,7 +4318,16 @@ fn note_media(session: &mut EditorSession, args: &Value) -> Result<CallToolResul
         return Err("notes is needed: what to remember about the file.".to_owned());
     }
     let time = number(args, &["time"]).unwrap_or(0.0).max(0.0);
+    let asset_url = session
+        .project
+        .asset(asset_id)
+        .map(|a| a.url().to_owned());
     let stored = session.notes.entry(asset_id).or_default();
+    if stored.is_empty()
+        && let Some(url) = &asset_url
+    {
+        stored.extend(load_disk_notes(url));
+    }
     let mut noted: Vec<Value> = Vec::new();
     for text in notes {
         let text = text.trim().to_owned();
@@ -3929,6 +4339,9 @@ fn note_media(session: &mut EditorSession, args: &Value) -> Result<CallToolResul
     }
     if noted.is_empty() {
         return Err("notes is empty: what to remember about the file.".to_owned());
+    }
+    if let Some(url) = &asset_url {
+        save_disk_notes(url, stored);
     }
     let all: Vec<Value> = session
         .notes
@@ -4198,6 +4611,12 @@ fn effects_json(clip: &Clip) -> Value {
             "threshold": round3(key.threshold),
             "feather": round3(key.feather),
         })),
+        "drop_shadow": clip.drop_shadow.map(|sh| json!({
+            "on": sh.on,
+            "opacity": round3(sh.opacity),
+            "blur": round3(sh.blur),
+            "distance": round3(sh.distance),
+        })),
         "voice_isolation": clip.voice_isolation.map(|voice| json!({
             "on": voice.on,
             "amount": round3(voice.amount),
@@ -4223,11 +4642,12 @@ fn set_effects(session: &mut EditorSession, args: &Value) -> Result<CallToolResu
     let levels = effect_args(args, &["levels"])?;
     let mask = effect_args(args, &["mask"])?;
     let green = effect_args(args, &["green_screen", "greenScreen", "chroma_key", "chromaKey"])?;
+    let drop_shadow = effect_args(args, &["drop_shadow", "dropShadow", "shadow"])?;
     let voice = effect_args(args, &["voice_isolation", "voiceIsolation"])?;
-    let visual = hue.is_some() || levels.is_some() || mask.is_some() || green.is_some();
+    let visual = hue.is_some() || levels.is_some() || mask.is_some() || green.is_some() || drop_shadow.is_some();
     if !visual && voice.is_none() {
         return Err(
-            "Nothing to change: give clip_id and at least one of hue_saturation, levels, mask, green_screen or voice_isolation."
+            "Nothing to change: give clip_id and at least one of hue_saturation, levels, mask, green_screen, drop_shadow or voice_isolation."
                 .to_owned(),
         );
     }
@@ -4384,6 +4804,34 @@ fn set_effects(session: &mut EditorSession, args: &Value) -> Result<CallToolResu
         };
     }
 
+    let mut next_drop_shadow = clip.drop_shadow;
+    if let Some(spec) = drop_shadow {
+        next_drop_shadow = if flag(spec, &["remove"]).unwrap_or(false) {
+            None
+        } else {
+            let mut sh = clip.drop_shadow.unwrap_or(TextShadow {
+                on: true,
+                color: Rgba::BLACK,
+                opacity: 0.65,
+                blur: 24.0,
+                distance: 12.0,
+            });
+            if let Some(on) = flag(spec, &["on"]) {
+                sh.on = on;
+            }
+            if let Some(v) = number(spec, &["opacity"]) {
+                sh.opacity = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = number(spec, &["blur"]) {
+                sh.blur = v.clamp(0.0, 120.0);
+            }
+            if let Some(v) = number(spec, &["distance"]) {
+                sh.distance = v.clamp(0.0, 120.0);
+            }
+            Some(sh)
+        };
+    }
+
     let mut next_voice = clip.voice_isolation;
     if let Some(spec) = voice {
         next_voice = if flag(spec, &["remove"]).unwrap_or(false) {
@@ -4409,13 +4857,14 @@ fn set_effects(session: &mut EditorSession, args: &Value) -> Result<CallToolResu
             clip.levels = next_levels;
             clip.mask = next_mask;
             clip.green_screen = next_green;
+            clip.drop_shadow = next_drop_shadow;
             clip.voice_isolation = next_voice;
         }
         clip_rows(project, vec![id])
     })?;
     Ok(CallToolResult::json(&json!({
         "clips": rows,
-        "note": "Levels is drawn by this build's exporter; hue and saturation, the mask, the chroma key and voice isolation are stored on the clip and wait for the exporter to draw them.",
+        "note": "Applied clip effects (hue/saturation, levels, mask, green screen, drop shadow, voice isolation) to live preview and export.",
     })))
 }
 
@@ -4429,6 +4878,25 @@ fn auto_edit(session: &mut EditorSession, args: &Value) -> Result<CallToolResult
     let prompt = needs_text(args, &["prompt", "request", "text"], "prompt")?.trim().to_owned();
     if prompt.is_empty() {
         return Err("prompt is empty: what should the cut become?".to_owned());
+    }
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("montage")
+        || lower.contains("auto edit")
+        || prompt.contains("自动剪辑")
+        || prompt.contains("一键成片")
+    {
+        if let Some(summary) = change(session, |project| {
+            crate::magic::auto_edit::build_montage(project)
+        })? {
+            return Ok(CallToolResult::json(&json!({
+                "prompt": prompt,
+                "mode": "montage",
+                "visual_clips": summary.visual_clips,
+                "has_music": summary.has_music,
+                "clips": session.project.clips.len(),
+                "duration": round3(summary.total_duration),
+            })));
+        }
     }
     let plan = magic::plan(&prompt, &session.project);
     let labels: Vec<String> = plan.edits.iter().map(|edit| edit.label().to_owned()).collect();

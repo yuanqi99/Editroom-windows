@@ -34,6 +34,7 @@ pub enum TitleBarAction {
     Redo,
     SelectTab(usize),
     CloseTab(usize),
+    CloseOtherTabs(usize),
     NewTab,
     ToggleLang,
     Magic,
@@ -88,28 +89,82 @@ pub fn draw(ui: &mut Ui<'_>, bar: TitleBar<'_>) -> Option<TitleBarAction> {
 
                 ui.spacer();
 
-                // Center: multi-project tab strip (`TabStrip.swift`).
+                // Center: multi-project tab strip (`TabStrip.swift`) with width cap, overflow dropdown,
+                // and right-click context menu (Close / Close Other Tabs).
                 ui.row().gap(4).items_center().children(|ui| {
-                    for (idx, tab) in bar.tabs.iter().enumerate() {
-                        let label = if tab.dirty {
-                            format!("{} ·", tab.title)
+                    const MAX_VISIBLE_TABS: usize = 4;
+                    let total_tabs = bar.tabs.len();
+                    let active_idx = bar.tabs.iter().position(|t| t.active).unwrap_or(0);
+                    let visible_indices: Vec<usize> = if total_tabs <= MAX_VISIBLE_TABS {
+                        (0..total_tabs).collect()
+                    } else {
+                        let start = active_idx
+                            .saturating_sub(MAX_VISIBLE_TABS / 2)
+                            .min(total_tabs - MAX_VISIBLE_TABS);
+                        (start..start + MAX_VISIBLE_TABS).collect()
+                    };
+
+                    for idx in visible_indices {
+                        let tab = &bar.tabs[idx];
+                        let short_title: String = if tab.title.chars().count() > 16 {
+                            let s: String = tab.title.chars().take(15).collect();
+                            format!("{s}…")
                         } else {
                             tab.title.to_owned()
                         };
-                        let clicked = if tab.active {
-                            ui.button(&label).outline().small().clicked()
+                        let label = if tab.dirty {
+                            format!("{short_title} ·")
                         } else {
-                            ui.button(&label).ghost().small().clicked()
+                            short_title
                         };
-                        if clicked {
+                        let resp = if tab.active {
+                            ui.button(&label).outline().small().response()
+                        } else {
+                            ui.button(&label).ghost().small().response()
+                        };
+                        if resp.clicked() {
                             action = Some(TitleBarAction::SelectTab(idx));
                         }
-                        if bar.tabs.len() > 1
+                        if total_tabs > 1 {
+                            ui.context_menu(&resp).children(|ui| {
+                                if ui.menu_item(l.t("关闭此标签页", "Close Tab")).clicked() {
+                                    action = Some(TitleBarAction::CloseTab(idx));
+                                }
+                                if ui
+                                    .menu_item(l.t("关闭其他标签页", "Close Other Tabs"))
+                                    .clicked()
+                                {
+                                    action = Some(TitleBarAction::CloseOtherTabs(idx));
+                                }
+                            });
+                        }
+                        if total_tabs > 1
                             && tab.active
                             && ui.button("×").ghost().small().clicked()
                         {
                             action = Some(TitleBarAction::CloseTab(idx));
                         }
+                    }
+                    if total_tabs > MAX_VISIBLE_TABS {
+                        let hidden = total_tabs - MAX_VISIBLE_TABS;
+                        let overflow_lbl = match l {
+                            Lang::Zh => format!("+{hidden} ▾"),
+                            Lang::En => format!("{hidden} more ▾"),
+                        };
+                        let ov_btn = ui.button(&overflow_lbl).ghost().small().response();
+                        ui.dropdown_menu(&ov_btn)
+                            .side(cpui::Side::Bottom)
+                            .align(cpui::Align::End)
+                            .children(|ui| {
+                                for (idx, tab) in bar.tabs.iter().enumerate() {
+                                    let mark = if tab.active { "✓ " } else { "   " };
+                                    let dot = if tab.dirty { " ·" } else { "" };
+                                    let item = format!("{mark}{}{dot}", tab.title);
+                                    if ui.menu_item(&item).clicked() {
+                                        action = Some(TitleBarAction::SelectTab(idx));
+                                    }
+                                }
+                            });
                     }
                     if ui
                         .button("+")

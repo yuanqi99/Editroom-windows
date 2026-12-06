@@ -7,6 +7,7 @@
 //! AVFoundation. `docs/spec-engine.md` §9 maps each macOS capability to its FFmpeg equivalent.
 
 pub mod audio;
+pub mod beats;
 pub mod captions;
 pub mod clock;
 pub mod effects;
@@ -18,6 +19,7 @@ pub mod media_worker;
 pub mod peaks;
 pub mod probe;
 pub mod ramp;
+pub mod scene_tags;
 pub mod strip;
 pub mod transcribe;
 

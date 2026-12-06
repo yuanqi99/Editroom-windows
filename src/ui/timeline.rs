@@ -106,11 +106,27 @@ pub struct Clip<'a> {
     /// `Clip.speed`: 1 is normal, and the clip prints anything else as a percentage.
     pub speed: f32,
     pub selected: bool,
+    /// Whether this clip is linked to a companion clip (e.g. V+A pair sharing `link_id`).
+    pub linked: bool,
     /// Seconds of fade at each end; 0 leaves that end bare.
     pub fade_in: f32,
     pub fade_out: f32,
+    pub fade_in_curve: crate::model::clip::FadeCurve,
+    pub fade_out_curve: crate::model::clip::FadeCurve,
+    /// Optional incoming transition duration in seconds (drawn as a cut pill on the left edge).
+    pub transition_in: f32,
     /// The media can't be found, so the clip goes `offline` red instead of its own colour.
     pub offline: bool,
+    /// Whether this clip sits on a locked track (drawn dimmed).
+    pub locked: bool,
+    /// Whether this clip is blocking an active sticky trim (drawn with coral-red outline & wash).
+    pub blocked: bool,
+    /// Freeze-frame, reversed, or color-graded badges.
+    pub freeze: bool,
+    pub reversed: bool,
+    pub graded: bool,
+    /// Custom RGBA fill color for `ClipKind::Solid`.
+    pub solid_color: Option<[u8; 4]>,
     /// The clip's own level trim, in dB, drawn as a line across the waveform.
     pub gain_db: f32,
     /// A key the caller uses to find the clip's media, handed back with the clip to [`Timeline::strip`]
@@ -128,9 +144,19 @@ impl<'a> Default for Clip<'a> {
             name: "",
             speed: 1.0,
             selected: false,
+            linked: false,
             fade_in: 0.0,
             fade_out: 0.0,
+            fade_in_curve: crate::model::clip::FadeCurve::Smooth,
+            fade_out_curve: crate::model::clip::FadeCurve::Smooth,
+            transition_in: 0.0,
             offline: false,
+            locked: false,
+            blocked: false,
+            freeze: false,
+            reversed: false,
+            graded: false,
+            solid_color: None,
             gain_db: 0.0,
             media: None,
         }
@@ -151,6 +177,8 @@ pub struct CaptionBlock<'a> {
     pub text: &'a str,
     /// Which of `text`'s words the playhead is on, if it is on one: that one draws in the accent.
     pub lit: Option<usize>,
+    /// Whether the user has selected this caption block for editing in the Inspector.
+    pub selected: bool,
 }
 
 /// One frame of a clip's strip: `width` × `height` non-premultiplied RGBA pixels, the layout
@@ -166,6 +194,18 @@ pub struct StripCell {
     pub pixels: Vec<u8>,
 }
 
+/// A live multiplayer-style AI cursor rendered over the timeline during Magic / MCP edits.
+#[derive(Debug, Clone)]
+pub struct AiCursor<'a> {
+    pub label: &'a str,
+    pub color: Color,
+    pub text_color: Color,
+    pub track: &'a str,
+    pub time: f32,
+    pub row_frac: f32,
+    pub alpha: f32,
+}
+
 /// Everything one frame of the panel draws.
 pub struct Timeline<'a> {
     pub palette: Palette,
@@ -176,26 +216,43 @@ pub struct Timeline<'a> {
     pub seconds_visible: f32,
     /// Horizontal scroll offset, in seconds at the left edge of the lane area.
     pub scroll_offset: f32,
+    /// Vertical scroll offset, in pixels (`TL-048`).
+    pub scroll_y: f32,
+    /// Adjustable track row height in pixels (`30.0..=110.0`, default `ROW_HEIGHT = 62.0`).
+    pub row_height: f32,
     /// Total duration of the edit, in seconds, for sizing the horizontal scrollbar.
     pub total_duration: f32,
+    /// Sequence frame rate used for sub-second ruler ticks & `:FF` labels.
+    pub fps: f32,
     /// The playhead, in seconds.
     pub playhead: f32,
     /// Optional In/Out range shown as a highlight bar on the ruler.
     pub in_point: Option<f32>,
     pub out_point: Option<f32>,
-    /// Sequence markers `(time_seconds, tint_hex)` shown on the ruler.
-    pub markers: &'a [(f32, u32)],
+    /// Sequence markers `(time_seconds, tint_hex, label)` shown on the ruler.
+    pub markers: &'a [(f32, u32, &'a str)],
     /// Hover skim time, when Skim mode is active and pointer is over the lanes.
     pub skim_time: Option<f32>,
+    /// Hover cut-blade preview time when the Blade/Cut tool (`C`) is active.
+    pub cut_blade: Option<f32>,
     /// Live vertical snap guide line time (drawn in white with top/bottom dots while dragging).
     pub snap_guide: Option<f32>,
     /// Highlighted target track name during cross-track drag.
     pub drop_track: Option<&'a str>,
     /// Translucent drag ghost rectangles `(track_name, start_s, duration_s)` while moving clips.
     pub drag_ghosts: &'a [(&'a str, f32, f32)],
+    /// Live box-selection rectangle in window coordinates while marquee-dragging (`TL-016`).
+    pub marquee: Option<Rect>,
+    /// Bright 3.5px trim-edge highlight `(track_name, time_s)` when hovering or trimming a clip edge (`TL-023`).
+    pub trim_edge: Option<(&'a str, f32)>,
+    /// Optional detected music beat timestamps (seconds) drawn as subtle ticks on the ruler (`MG-054`).
+    pub beat_times: &'a [f32],
+    /// Live multiplayer-style AI cursors gliding across the timeline during Magic / MCP edits.
+    pub ai_cursors: &'a [AiCursor<'a>],
     pub snapping: bool,
     pub sticky: bool,
     pub skimming: bool,
+    pub flat_strip: bool,
     pub tool_cut: bool,
     /// The media's own frames for a clip: `strip(clip, cells, width, height)` answers `cells`
     /// pictures of `width` × `height` pixels across the clip, `None` where ffmpeg had none.
@@ -236,8 +293,11 @@ impl Timeline<'_> {
         }
         self.seconds_visible.to_bits().hash(&mut hasher);
         self.scroll_offset.to_bits().hash(&mut hasher);
+        self.scroll_y.to_bits().hash(&mut hasher);
+        self.row_height.to_bits().hash(&mut hasher);
         self.playhead.to_bits().hash(&mut hasher);
         self.skim_time.map(f32::to_bits).hash(&mut hasher);
+        self.cut_blade.map(f32::to_bits).hash(&mut hasher);
         self.snap_guide.map(f32::to_bits).hash(&mut hasher);
         self.drop_track.hash(&mut hasher);
         self.drag_ghosts.len().hash(&mut hasher);
@@ -245,6 +305,29 @@ impl Timeline<'_> {
             tr.hash(&mut hasher);
             s.to_bits().hash(&mut hasher);
             d.to_bits().hash(&mut hasher);
+        }
+        if let Some(m) = self.marquee {
+            m.x.to_bits().hash(&mut hasher);
+            m.y.to_bits().hash(&mut hasher);
+            m.w.to_bits().hash(&mut hasher);
+            m.h.to_bits().hash(&mut hasher);
+        }
+        if let Some((tr, t)) = self.trim_edge {
+            tr.hash(&mut hasher);
+            t.to_bits().hash(&mut hasher);
+        }
+        self.beat_times.len().hash(&mut hasher);
+        self.ai_cursors.len().hash(&mut hasher);
+        for cur in self.ai_cursors {
+            cur.label.hash(&mut hasher);
+            for c in [cur.color, cur.text_color] {
+                for ch in [c.r, c.g, c.b, c.a] {
+                    ch.to_bits().hash(&mut hasher);
+                }
+            }
+            cur.track.hash(&mut hasher);
+            cur.time.to_bits().hash(&mut hasher);
+            cur.row_frac.to_bits().hash(&mut hasher);
         }
         for track in self.tracks {
             track.name.hash(&mut hasher);
@@ -259,13 +342,16 @@ impl Timeline<'_> {
             clip.track.hash(&mut hasher);
             clip.name.hash(&mut hasher);
             (clip.kind as u8).hash(&mut hasher);
-            for value in [clip.start, clip.duration, clip.speed, clip.fade_in, clip.fade_out] {
+            for value in [clip.start, clip.duration, clip.speed, clip.fade_in, clip.fade_out, clip.transition_in] {
                 value.to_bits().hash(&mut hasher);
             }
             clip.gain_db.to_bits().hash(&mut hasher);
-            for flag in [clip.selected, clip.offline] {
+            for flag in [clip.selected, clip.linked, clip.offline, clip.locked, clip.freeze, clip.reversed, clip.graded] {
                 flag.hash(&mut hasher);
             }
+            (clip.fade_in_curve as u8).hash(&mut hasher);
+            (clip.fade_out_curve as u8).hash(&mut hasher);
+            clip.solid_color.hash(&mut hasher);
             clip.media.hash(&mut hasher);
         }
         // The caption row: its blocks, and which word each one is lighting. The lit word follows
@@ -280,6 +366,7 @@ impl Timeline<'_> {
                     block.end.to_bits().hash(&mut hasher);
                     block.text.hash(&mut hasher);
                     block.lit.hash(&mut hasher);
+                    block.selected.hash(&mut hasher);
                 }
             }
         }
@@ -302,7 +389,15 @@ struct Rows {
     bottom: f32,
 }
 
-fn rows_for(tracks: &[TrackHeader<'_>], top: f32, captions: bool) -> Rows {
+fn effective_row_height(t: &Timeline<'_>) -> f32 {
+    if t.row_height >= 24.0 {
+        t.row_height.clamp(30.0, 110.0)
+    } else {
+        ROW_HEIGHT
+    }
+}
+
+fn rows_for(tracks: &[TrackHeader<'_>], top: f32, captions: bool, row_height: f32) -> Rows {
     let mut y = top;
     // The caption row, at the very top: `TimelineLayout.init` puts it before the video zone and
     // takes `captionRow + gap` off everything below it.
@@ -318,7 +413,7 @@ fn rows_for(tracks: &[TrackHeader<'_>], top: f32, captions: bool) -> Rows {
     for i in (0..tracks.len()).rev() {
         if tracks[i].kind != ClipKind::Audio {
             rows.push((i, y));
-            y += ROW_HEIGHT + GAP;
+            y += row_height + GAP;
         }
     }
     let divider = y;
@@ -327,7 +422,7 @@ fn rows_for(tracks: &[TrackHeader<'_>], top: f32, captions: bool) -> Rows {
     for (i, track) in tracks.iter().enumerate() {
         if track.kind == ClipKind::Audio {
             rows.push((i, y));
-            y += ROW_HEIGHT + GAP;
+            y += row_height + GAP;
         }
     }
     let audio_zone = y;
@@ -372,15 +467,19 @@ pub enum TimelineAction {
     ToggleSnap,
     ToggleSticky,
     ToggleSkim,
+    ToggleStrip,
     Split,
     Delete,
+    ZoomToFit,
     CloseGaps,
     ToggleTrackMute(usize),
     ToggleTrackSolo(usize),
     ToggleTrackLock(usize),
     AddVideoTrack,
     AddAudioTrack,
+    DeleteTrack(usize),
     ScrollTo(f32),
+    ZoomTo { scroll_offset: f32, seconds_visible: f32 },
     ClipDissolve,
     ClipDuplicate,
     ClipDetachAudio,
@@ -388,7 +487,14 @@ pub enum TimelineAction {
     ClipReverse,
     ClipCopyGrade,
     ClipPasteGrade,
+    ClipPasteAttrs,
     ClipRippleDelete,
+    PasteClips,
+    AddMarker,
+    SetIn,
+    SetOut,
+    ClearInOut,
+    DropMedia { payload: crate::ui::library::DragMedia, x: f32, y: f32 },
 }
 
 /// Lays the panel out: the toolbar, the ruler, the headers beside the lanes, and the scrollbar.
@@ -401,10 +507,12 @@ pub fn draw(
     timeline: &Timeline<'_>,
     extra_revision: u64,
     can_paste_grade: bool,
-) -> Option<TimelineAction> {
+    can_detach_audio: bool,
+) -> (Option<TimelineAction>, bool) {
     let t = timeline;
     let mut action = None;
-    ui.column().w_fill().h(height).gap(0).children(|ui| {
+    let mut menu_open = false;
+    let (_, timeline_resp) = ui.column().w_fill().h(height).gap(0).children_with_response(|ui| {
         // The toolbar, and the hairline it draws along its own bottom edge.
         let tb_resp = ui
             .canvas(Sizing::FILL, TOOLBAR_BAND)
@@ -414,9 +522,9 @@ pub fn draw(
             if let Some((px, _py)) = ui.pointer() {
                 let lx = px - rect.x;
                 // Dynamic chip boundaries matching both Chinese (narrower) and English labels.
-                let (snap_end, sticky_end, skim_end) = match t.lang {
-                    Lang::Zh => (142.0, 200.0, 258.0),
-                    Lang::En => (146.0, 214.0, 280.0),
+                let (snap_end, sticky_end, skim_end, strip_end) = match t.lang {
+                    Lang::Zh => (142.0, 200.0, 258.0, 316.0),
+                    Lang::En => (146.0, 214.0, 280.0, 344.0),
                 };
                 let (del_x, split_x) = match t.lang {
                     Lang::Zh => (rect.w - 72.0, rect.w - 114.0),
@@ -432,8 +540,15 @@ pub fn draw(
                     action = Some(TimelineAction::ToggleSticky);
                 } else if (sticky_end + 4.0..=skim_end).contains(&lx) {
                     action = Some(TimelineAction::ToggleSkim);
+                } else if (skim_end + 4.0..=strip_end).contains(&lx) {
+                    action = Some(TimelineAction::ToggleStrip);
+                } else if (t.in_point.is_some() || t.out_point.is_some())
+                    && lx >= strip_end + 10.0
+                    && lx <= strip_end + 170.0
+                {
+                    action = Some(TimelineAction::ClearInOut);
                 } else if lx >= rect.w - 30.0 {
-                    action = Some(TimelineAction::CloseGaps);
+                    action = Some(TimelineAction::ZoomToFit);
                 } else if lx >= del_x {
                     action = Some(TimelineAction::Delete);
                 } else if lx >= split_x {
@@ -454,14 +569,15 @@ pub fn draw(
                 if let Some((px, py)) = ui.pointer() {
                     let lx = px - rect.x;
                     let ly = py - rect.y;
-                    let layout = rows_for(t.tracks, 0.0, t.caption_blocks.is_some());
+                    let rh = effective_row_height(t);
+                    let layout = rows_for(t.tracks, -t.scroll_y, t.caption_blocks.is_some(), rh);
                     if ly >= layout.video_zone && ly <= layout.video_zone + ZONE {
                         action = Some(TimelineAction::AddVideoTrack);
                     } else if ly >= layout.audio_zone && ly <= layout.audio_zone + ZONE {
                         action = Some(TimelineAction::AddAudioTrack);
                     } else {
                         for (track_idx, row_y) in layout.rows {
-                            if ly >= row_y && ly <= row_y + ROW_HEIGHT {
+                            if ly >= row_y && ly <= row_y + rh {
                                 let is_audio = t.tracks[track_idx].kind == ClipKind::Audio;
                                 let mut bx = 12.0 + 24.0 + 3.0;
                                 if is_audio {
@@ -495,6 +611,57 @@ pub fn draw(
                     }
                 }
             }
+            // Right-click context menu on track header column (`TL-054`: Delete Track / Add Track).
+            let hdr_hovered_track = ui.pointer().and_then(|(_, py)| {
+                let rect = hdr_resp.rect();
+                let ly = py - rect.y;
+                let rh = effective_row_height(t);
+                let layout = rows_for(t.tracks, -t.scroll_y, t.caption_blocks.is_some(), rh);
+                layout
+                    .rows
+                    .into_iter()
+                    .find(|&(_, row_y)| ly >= row_y && ly <= row_y + rh)
+                    .map(|(idx, _)| idx)
+            });
+            let l_hdr = t.lang;
+            if ui.context_menu(&hdr_resp).children(|ui| {
+                if ui
+                    .menu_item(l_hdr.t("添加视频轨道", "Add Video Track"))
+                    .clicked()
+                {
+                    action = Some(TimelineAction::AddVideoTrack);
+                }
+                if ui
+                    .menu_item(l_hdr.t("添加音频轨道", "Add Audio Track"))
+                    .clicked()
+                {
+                    action = Some(TimelineAction::AddAudioTrack);
+                }
+                if let Some(tidx) = hdr_hovered_track {
+                    ui.menu_separator();
+                    let track = &t.tracks[tidx];
+                    let same_kind_count = t
+                        .tracks
+                        .iter()
+                        .filter(|other| (other.kind == ClipKind::Audio) == (track.kind == ClipKind::Audio))
+                        .count();
+                    let label = if l_hdr.is_zh() {
+                        format!("删除轨道 {}", track.name)
+                    } else {
+                        format!("Delete Track {}", track.name)
+                    };
+                    if ui
+                        .menu_item(label)
+                        .danger()
+                        .disabled(same_kind_count <= 1 || track.locked)
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::DeleteTrack(tidx));
+                    }
+                }
+            }).is_some() {
+                menu_open = true;
+            }
             let lanes_resp = ui
                 .custom_area(LANES_TAG, Sizing::FILL, Sizing::FILL)
                 .opaque()
@@ -502,90 +669,141 @@ pub fn draw(
                 .response();
             let has_selection = t.clips.iter().any(|c| c.selected);
             let l = t.lang;
-            ui.context_menu(&lanes_resp).children(|ui| {
-                if ui
-                    .menu_item(l.t("在播放头切割", "Split at Playhead"))
-                    .shortcut(Shortcut::command('k'))
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::Split);
+            if ui.context_menu(&lanes_resp).children(|ui| {
+                if has_selection {
+                    if ui
+                        .menu_item(l.t("在播放头切割", "Split at Playhead"))
+                        .shortcut(Shortcut::command('k'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::Split);
+                    }
+                    if ui
+                        .menu_item(l.t("添加叠化转场", "Add Cross Dissolve"))
+                        .shortcut(Shortcut::command('d'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipDissolve);
+                    }
+                    if ui
+                        .menu_item(l.t("复制片段", "Duplicate"))
+                        .shortcut(Shortcut::command('d').shift())
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipDuplicate);
+                    }
+                    if ui
+                        .menu_item(if can_detach_audio {
+                            l.t("音视频分离", "Detach Audio")
+                        } else {
+                            l.t("音视频已分离", "Audio Detached")
+                        })
+                        .shortcut(Shortcut::command('l').shift())
+                        .disabled(!can_detach_audio)
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipDetachAudio);
+                    }
+                    if ui
+                        .menu_item(l.t("插入定格帧", "Freeze Frame"))
+                        .shortcut(Shortcut::new('f').alt())
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipFreeze);
+                    }
+                    if ui
+                        .menu_item(l.t("切换倒放", "Reverse"))
+                        .shortcut(Shortcut::new('r').alt())
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipReverse);
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(l.t("复制调色", "Copy Grade"))
+                        .shortcut(Shortcut::command('c').shift())
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipCopyGrade);
+                    }
+                    if ui
+                        .menu_item(l.t("粘贴调色", "Paste Grade"))
+                        .shortcut(Shortcut::command('v').shift())
+                        .disabled(!can_paste_grade)
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipPasteGrade);
+                    }
+                    if ui
+                        .menu_item(l.t("选择性粘贴属性…", "Paste Attributes…"))
+                        .disabled(!can_paste_grade)
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipPasteAttrs);
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(l.t("删除片段", "Delete"))
+                        .danger()
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::Delete);
+                    }
+                    if ui
+                        .menu_item(l.t("波纹删除", "Ripple Delete"))
+                        .danger()
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClipRippleDelete);
+                    }
+                } else {
+                    // Blank lane context menu (`TL-055`).
+                    if ui
+                        .menu_item(l.t("在播放头粘贴片段", "Paste at Playhead"))
+                        .shortcut(Shortcut::command('v'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::PasteClips);
+                    }
+                    if ui
+                        .menu_item(l.t("消除轨道空隙", "Close Gaps"))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::CloseGaps);
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(l.t("添加标记", "Add Marker"))
+                        .shortcut(Shortcut::new('m'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::AddMarker);
+                    }
+                    if ui
+                        .menu_item(l.t("设为入点 (In)", "Set In Point"))
+                        .shortcut(Shortcut::new('i'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::SetIn);
+                    }
+                    if ui
+                        .menu_item(l.t("设为出点 (Out)", "Set Out Point"))
+                        .shortcut(Shortcut::new('o'))
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::SetOut);
+                    }
+                    if ui
+                        .menu_item(l.t("清除出入点", "Clear In / Out"))
+                        .shortcut(Shortcut::new('x').shift())
+                        .clicked()
+                    {
+                        action = Some(TimelineAction::ClearInOut);
+                    }
                 }
-                if ui
-                    .menu_item(l.t("添加叠化转场", "Add Cross Dissolve"))
-                    .shortcut(Shortcut::command('d'))
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipDissolve);
-                }
-                if ui
-                    .menu_item(l.t("复制片段", "Duplicate"))
-                    .shortcut(Shortcut::command('d').shift())
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipDuplicate);
-                }
-                if ui
-                    .menu_item(l.t("音视频分离", "Detach Audio"))
-                    .shortcut(Shortcut::command('l').shift())
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipDetachAudio);
-                }
-                if ui
-                    .menu_item(l.t("插入定格帧", "Freeze Frame"))
-                    .shortcut(Shortcut::new('f').alt())
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipFreeze);
-                }
-                if ui
-                    .menu_item(l.t("切换倒放", "Reverse"))
-                    .shortcut(Shortcut::new('r').alt())
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipReverse);
-                }
-                ui.menu_separator();
-                if ui
-                    .menu_item(l.t("复制调色", "Copy Grade"))
-                    .shortcut(Shortcut::command('c').shift())
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipCopyGrade);
-                }
-                if ui
-                    .menu_item(l.t("粘贴调色", "Paste Grade"))
-                    .shortcut(Shortcut::command('v').shift())
-                    .disabled(!has_selection || !can_paste_grade)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipPasteGrade);
-                }
-                ui.menu_separator();
-                if ui
-                    .menu_item(l.t("删除片段", "Delete"))
-                    .danger()
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::Delete);
-                }
-                if ui
-                    .menu_item(l.t("波纹删除", "Ripple Delete"))
-                    .danger()
-                    .disabled(!has_selection)
-                    .clicked()
-                {
-                    action = Some(TimelineAction::ClipRippleDelete);
-                }
-            });
+            }).is_some() {
+                menu_open = true;
+            }
         });
         let sb_resp = ui
             .canvas(Sizing::FILL, SCROLLBAR)
@@ -599,16 +817,56 @@ pub fn draw(
                     .max(t.seconds_visible * 1.25)
                     .max(t.scroll_offset + t.seconds_visible)
                     .max(1.0);
+                let len = (band.lane_w * (t.seconds_visible / world).clamp(0.05, 1.0)).max(28.0);
                 let max_scroll = (world - t.seconds_visible).max(0.0);
-                let frac = ((px - rect.x - band.lane_x) / band.lane_w).clamp(0.0, 1.0);
-                let half_view = (t.seconds_visible * 0.5) / world;
-                let norm = ((frac - half_view) / (1.0 - t.seconds_visible / world).max(1e-4))
-                    .clamp(0.0, 1.0);
-                action = Some(TimelineAction::ScrollTo(norm * max_scroll));
+                let cur_frac = if max_scroll > 1e-4 {
+                    (t.scroll_offset / max_scroll).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let travel = (band.lane_w - len - 6.0).max(0.0);
+                let thumb_left = rect.x + band.lane_x + 3.0 + cur_frac * travel;
+                let thumb_right = thumb_left + len;
+                let frac = ((px - rect.x - band.lane_x) / band.lane_w.max(1.0)).clamp(0.0, 1.0);
+                let cursor_t = frac * world;
+                if (px - thumb_left).abs() <= 11.0 {
+                    // Drag left zoom handle: anchor right edge (`TL-050`).
+                    let right_t = t.scroll_offset + t.seconds_visible;
+                    let new_start = cursor_t.clamp(0.0, (right_t - 2.0).max(0.0));
+                    let new_vis = (right_t - new_start).clamp(2.0, 600.0);
+                    action = Some(TimelineAction::ZoomTo {
+                        scroll_offset: new_start,
+                        seconds_visible: new_vis,
+                    });
+                } else if (px - thumb_right).abs() <= 11.0 {
+                    // Drag right zoom handle: anchor left edge (`TL-050`).
+                    let new_vis = (cursor_t - t.scroll_offset).clamp(2.0, 600.0);
+                    action = Some(TimelineAction::ZoomTo {
+                        scroll_offset: t.scroll_offset,
+                        seconds_visible: new_vis,
+                    });
+                } else {
+                    let half_view = (t.seconds_visible * 0.5) / world;
+                    let norm = ((frac - half_view) / (1.0 - t.seconds_visible / world).max(1e-4))
+                        .clamp(0.0, 1.0);
+                    action = Some(TimelineAction::ScrollTo(norm * max_scroll));
+                }
             }
         }
     });
-    action
+    if action.is_none() {
+        let mut drop = ui.drop_target::<crate::ui::library::DragMedia>(&timeline_resp);
+        if let Some(payload) = drop.drop() {
+            let rect = timeline_resp.rect();
+            let (px, py) = ui.pointer().unwrap_or((rect.x + HEADER_WIDTH, rect.y + TOOLBAR + RULER));
+            action = Some(TimelineAction::DropMedia {
+                payload,
+                x: px,
+                y: py,
+            });
+        }
+    }
+    (action, menu_open)
 }
 
 /// The toolbar's canvas: `draw_toolbar` unchanged, with the canvas's own width.
@@ -635,9 +893,22 @@ fn paint_ruler(p: &mut Painter<'_>, t: &Timeline<'_>) {
         band.pps,
         t.scroll_offset,
         0.0,
+        if t.fps > 1.0 { t.fps } else { FPS },
     );
 
-    // In/Out range highlight bar on the ruler (`TimelineCanvas.swift`).
+    // Subtle musical Beat Grid ticks on the bottom of the ruler (`MG-054`).
+    if !t.beat_times.is_empty() {
+        let beat_col = Color::hex(0xF2B33D).alpha(0.55);
+        for (idx, &bt) in t.beat_times.iter().enumerate() {
+            let bx = band.lane_x + (bt - t.scroll_offset) * band.pps;
+            if bx >= band.lane_x && bx <= band.lane_right {
+                let h = if idx % 4 == 0 { 6.0 } else { 3.0 };
+                p.rect(Rect::new(bx - 0.5, RULER - h, 1.0, h), beat_col);
+            }
+        }
+    }
+
+    // In/Out range highlight bar + white `[` / `]` brackets on the ruler (`TimelineCanvas.swift:1812`).
     if t.in_point.is_some() || t.out_point.is_some() {
         let from = t.in_point.unwrap_or(0.0);
         let to = t.out_point.unwrap_or(t.total_duration.max(from));
@@ -651,17 +922,52 @@ fn paint_ruler(p: &mut Painter<'_>, t: &Timeline<'_>) {
                 );
             }
         }
+        let bracket_col = Color::hex(0xFFFFFF).alpha(0.92);
+        if let Some(inp) = t.in_point {
+            let ix = band.lane_x + (inp - t.scroll_offset) * band.pps;
+            if ix >= band.lane_x && ix <= band.lane_right {
+                p.rect(Rect::new(ix, 2.0, 2.0, RULER - 4.0), bracket_col);
+                p.rect(Rect::new(ix, 2.0, 5.5, 2.0), bracket_col);
+                p.rect(Rect::new(ix, RULER - 4.0, 5.5, 2.0), bracket_col);
+            }
+        }
+        if let Some(outp) = t.out_point {
+            let ox = band.lane_x + (outp - t.scroll_offset) * band.pps;
+            if ox >= band.lane_x && ox <= band.lane_right {
+                p.rect(Rect::new(ox - 2.0, 2.0, 2.0, RULER - 4.0), bracket_col);
+                p.rect(Rect::new(ox - 5.5, 2.0, 5.5, 2.0), bracket_col);
+                p.rect(Rect::new(ox - 5.5, RULER - 4.0, 5.5, 2.0), bracket_col);
+            }
+        }
     }
 
-    // Sequence markers on the ruler.
-    for &(mt, hex) in t.markers {
+    // Sequence markers on the ruler: colored flag + stem + label (`TimelineCanvas.swift:1790`).
+    let mfont = Font::ui(9.5).weight(FontWeight::MEDIUM);
+    for (idx, &(mt, hex, mlabel)) in t.markers.iter().enumerate() {
         let mx = band.lane_x + (mt - t.scroll_offset) * band.pps;
         if mx >= band.lane_x && mx <= band.lane_right {
-            p.rounded(
-                Rect::new(mx - 3.5, RULER - 11.0, 7.0, 7.0),
-                2.0,
-                Color::hex(hex),
-            );
+            let col = Color::hex(hex);
+            p.rect(Rect::new(mx - 0.75, RULER - 13.0, 1.5, 13.0), col);
+            p.rounded(Rect::new(mx - 0.5, RULER - 14.0, 9.0, 7.5), 2.0, col);
+            if !mlabel.is_empty() {
+                let next_x = t
+                    .markers
+                    .get(idx + 1)
+                    .map(|&(nt, _, _)| band.lane_x + (nt - t.scroll_offset) * band.pps)
+                    .unwrap_or(band.lane_right)
+                    .min(band.lane_right);
+                let avail = next_x - (mx + 12.0) - 4.0;
+                if avail > 20.0 {
+                    let shown: String = if p.measure(mfont, mlabel) <= avail {
+                        mlabel.to_owned()
+                    } else {
+                        mlabel.chars().take(8).collect()
+                    };
+                    if !shown.is_empty() && p.measure(mfont, &shown) <= avail {
+                        p.text(mfont, (mx + 11.0, RULER - 15.0), &shown, col.alpha(0.92));
+                    }
+                }
+            }
         }
     }
 
@@ -684,7 +990,8 @@ fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let layout = rows_for(t.tracks, 0.0, t.caption_blocks.is_some());
+    let rh = effective_row_height(t);
+    let layout = rows_for(t.tracks, -t.scroll_y, t.caption_blocks.is_some(), rh);
     p.rect(Rect::new(0.0, 0.0, w, h), pal.bg_c());
 
     // The caption row's own header cell, above the track headers (`CaptionHeader`,
@@ -695,16 +1002,16 @@ fn paint_header(p: &mut Painter<'_>, t: &Timeline<'_>) {
         p.text(
             Font::ui(10.5).weight(FontWeight::MEDIUM),
             (12.0, y + CAPTION_ROW * 0.5 - 7.0),
-            "Captions",
+            t.lang.t("字幕", "Captions"),
             pal.text_dim_c(),
         );
     }
 
     for &(index, y) in &layout.rows {
         let track = &t.tracks[index];
-        p.rect(Rect::new(0.0, y, HEADER_WIDTH, ROW_HEIGHT), pal.panel_c());
-        p.rect(Rect::new(0.0, y + ROW_HEIGHT, HEADER_WIDTH, GAP), hairline(pal, false));
-        draw_header(p, pal, t, track, y);
+        p.rect(Rect::new(0.0, y, HEADER_WIDTH, rh), pal.panel_c());
+        p.rect(Rect::new(0.0, y + rh, HEADER_WIDTH, GAP), hairline(pal, false));
+        draw_header(p, pal, t, track, y, rh);
     }
     for (y, label) in [
         (layout.video_zone, t.lang.t("视频", "Video")),
@@ -766,8 +1073,9 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
     let lane_right = (rect.right() - ROW_SCALE).max(lane_x + 1.0);
     let lane_w = (lane_right - lane_x).max(1.0);
     let pps = lane_w / t.seconds_visible.max(0.001);
+    let rh = effective_row_height(t);
     let lanes_bottom = rect.bottom();
-    let layout = rows_for(t.tracks, rect.y, t.caption_blocks.is_some());
+    let layout = rows_for(t.tracks, rect.y - t.scroll_y, t.caption_blocks.is_some(), rh);
 
     // The background, and the scale column at the right it also fills.
     frame.rect(area, pal.bg_c());
@@ -795,8 +1103,8 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
         if t.drop_track == Some(track.name) {
             lane = lane.mix(pal.accent_c(), 0.14);
         }
-        frame.rect(Rect::new(lane_x, y, lane_w, ROW_HEIGHT), lane);
-        frame.rect(Rect::new(lane_x, y + ROW_HEIGHT, lane_w, GAP), hairline(pal, false));
+        frame.rect(Rect::new(lane_x, y, lane_w, rh), lane);
+        frame.rect(Rect::new(lane_x, y + rh, lane_w, GAP), hairline(pal, false));
     }
     // The band between the picture and the sound.
     frame.rect(Rect::new(lane_x, layout.divider, lane_w, DIVIDER), pal.bg_c());
@@ -828,7 +1136,7 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
             .map(|(_, y)| *y)
             .unwrap_or(rect.y + ZONE);
         let x = lane_x + (lane_w - tw) * 0.5;
-        text(frame, hint_font, (x, y + ROW_HEIGHT * 0.5 - 7.0), hint, pal.hint_c(), area);
+        text(frame, hint_font, (x, y + rh * 0.5 - 7.0), hint, pal.hint_c(), area);
     }
 
     // Translucent drag ghost previews while moving clips (`TimelineCanvas.swift:1444`).
@@ -841,13 +1149,41 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
             let x0 = (lane_x + (g_start - t.scroll_offset) * pps).max(lane_x);
             let x1 = (lane_x + (g_start + g_dur - t.scroll_offset) * pps).min(lane_right);
             if x1 > x0 + 1.0 {
-                let r = Rect::new(x0, y + 3.0, x1 - x0, ROW_HEIGHT - 6.0);
+                let r = Rect::new(x0, y + 3.0, x1 - x0, rh - 6.0);
                 frame.rounded(r, 6.0, pal.accent_c().alpha(0.28));
                 frame.rect(Rect::new(r.x, r.y, r.w, 1.5), pal.text_c().alpha(0.85));
                 frame.rect(
                     Rect::new(r.x, r.y + r.h - 1.5, r.w, 1.5),
                     pal.text_c().alpha(0.85),
                 );
+            }
+        }
+    }
+
+    // Faint vertical marker lines down through all lanes (`TimelineCanvas.swift:1635`).
+    for &(mt, tint, _) in t.markers {
+        let mx = lane_x + (mt - t.scroll_offset) * pps;
+        if mx >= lane_x && mx <= lane_right {
+            frame.rect(
+                Rect::new(mx - 0.5, rect.y, 1.0, lanes_bottom - rect.y),
+                Color::hex(tint).alpha(0.32),
+            );
+        }
+    }
+
+    // Dim the lanes outside an active In/Out range (`TimelineCanvas.swift:1629`).
+    if t.in_point.is_some() || t.out_point.is_some() {
+        let dim = Color::hex(0x000000).alpha(0.30);
+        if let Some(inp) = t.in_point {
+            let ix = (lane_x + (inp - t.scroll_offset) * pps).clamp(lane_x, lane_right);
+            if ix > lane_x {
+                frame.rect(Rect::new(lane_x, rect.y, ix - lane_x, lanes_bottom - rect.y), dim);
+            }
+        }
+        if let Some(outp) = t.out_point {
+            let ox = (lane_x + (outp - t.scroll_offset) * pps).clamp(lane_x, lane_right);
+            if ox < lane_right {
+                frame.rect(Rect::new(ox, rect.y, lane_right - ox, lanes_bottom - rect.y), dim);
             }
         }
     }
@@ -867,6 +1203,37 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
         }
     }
 
+    // Bright 3.5px trim-edge highlight bar on hovered/active trim edge (`TL-023`).
+    if let Some((edge_track, edge_t)) = t.trim_edge {
+        if let Some(&(_, y)) = layout
+            .rows
+            .iter()
+            .find(|(idx, _)| t.tracks[*idx].name == edge_track)
+        {
+            let ex = lane_x + (edge_t - t.scroll_offset) * pps;
+            if ex >= lane_x && ex <= lane_right {
+                frame.rounded(
+                    Rect::new(ex - 1.75, y + 3.0, 3.5, rh - 6.0),
+                    1.5,
+                    pal.ink_at(0.95),
+                );
+            }
+        }
+    }
+
+    // Translucent box-selection marquee rectangle (`TL-016`).
+    if let Some(m) = t.marquee {
+        let x0 = m.x.max(lane_x);
+        let y0 = m.y.max(rect.y);
+        let x1 = (m.x + m.w).min(lane_right);
+        let y1 = (m.y + m.h).min(lanes_bottom);
+        if x1 > x0 + 1.0 && y1 > y0 + 1.0 {
+            let mr = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            frame.rect(mr, pal.accent_c().alpha(0.16));
+            outline(frame, mr, 2.0, 1.25, pal.accent_c().alpha(0.85), area);
+        }
+    }
+
     // The skim line, when Skimming is enabled and pointer is over the lanes.
     if let Some(skim) = t.skim_time {
         let sx = lane_x + (skim - t.scroll_offset) * pps;
@@ -874,6 +1241,17 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
             frame.rect(
                 Rect::new(sx - 0.5, rect.y, 1.0, lanes_bottom - rect.y),
                 pal.ink_at(0.55),
+            );
+        }
+    }
+
+    // Cut / Blade tool hover preview line (`TimelineCanvas.swift:1581`).
+    if let Some(blade_t) = t.cut_blade {
+        let bx = lane_x + (blade_t - t.scroll_offset) * pps;
+        if bx >= lane_x && bx <= lane_right {
+            frame.rect(
+                Rect::new(bx - 0.75, rect.y, 1.5, lanes_bottom - rect.y),
+                Color::hex(0xFFFFFF).alpha(0.92),
             );
         }
     }
@@ -887,7 +1265,193 @@ pub fn paint_lanes(frame: &mut Frame<'_>, rect: Rect, timeline: &Timeline<'_>) {
         );
     }
 
-    draw_scale_bar(frame, pal, lane_right, rect.y, lanes_bottom, &layout);
+    // Live multiplayer-style AI cursors (Claude / ChatGPT / Local) gliding over active clips.
+    if !t.ai_cursors.is_empty() {
+        draw_ai_cursors(frame, t, &layout, rh, lane_x, lane_right, pps, area);
+    }
+
+    draw_scale_bar(frame, pal, lane_right, rect.y, lanes_bottom, t.scroll_y, &layout);
+}
+
+/// Draws Figma-style colored pointer arrows + rounded name pills (`Claude`, `ChatGPT`, `Local`)
+/// directly on top of the timeline lanes while Magic AI or external MCP agents are editing.
+fn draw_ai_cursors(
+    frame: &mut Frame<'_>,
+    t: &Timeline<'_>,
+    layout: &Rows,
+    rh: f32,
+    lane_x: f32,
+    lane_right: f32,
+    pps: f32,
+    area: Rect,
+) {
+    let badge_font = Font::ui(10.5).weight(FontWeight::SEMIBOLD);
+    for cur in t.ai_cursors {
+        let Some(&(_, row_y)) = layout
+            .rows
+            .iter()
+            .find(|(idx, _)| t.tracks[*idx].name == cur.track)
+            .or_else(|| layout.rows.first())
+        else {
+            continue;
+        };
+        let cx = lane_x + (cur.time - t.scroll_offset) * pps;
+        if cx < lane_x - 24.0 || cx > lane_right + 24.0 {
+            continue;
+        }
+        let cy = row_y + rh * cur.row_frac.clamp(0.15, 0.92);
+
+        let a = cur.alpha.clamp(0.0, 1.0);
+        if a <= 0.01 {
+            continue;
+        }
+        // Highlight the clip currently being touched by this AI cursor.
+        if let Some(clip) = t.clips.iter().find(|c| {
+            c.track == cur.track && cur.time >= c.start - 0.05 && cur.time <= c.start + c.duration + 0.05
+        }) {
+            let x0 = (lane_x + (clip.start - t.scroll_offset) * pps).max(lane_x);
+            let x1 = (lane_x + (clip.start + clip.duration - t.scroll_offset) * pps).min(lane_right);
+            if x1 > x0 + 2.0 {
+                let cr = Rect::new(x0, row_y + 2.0, x1 - x0, rh - 4.0);
+                outline(frame, cr, 7.0, 1.75, cur.color.alpha(0.88 * a), area);
+            }
+        }
+
+        // Use cached 2x-supersampled anti-aliased angled pointer arrow bitmap (zero per-frame SDF work).
+        let fill_col = if cur.label.eq_ignore_ascii_case("local") {
+            Color::hex(0x1E1E22)
+        } else {
+            cur.color
+        };
+        let arrow_w = 18.0f32;
+        let arrow_h = 20.0f32;
+        let px_w = 36u32;
+        let px_h = 40u32;
+        let pixels = cached_cursor_arrow(px_w, px_h, fill_col);
+        frame.pixels_scaled(
+            Rect::new(cx - 1.5, cy - 1.5, arrow_w, arrow_h),
+            px_w,
+            px_h,
+            &pixels,
+            area,
+        );
+
+        // Rounded name pill badge offset below-right of the cursor tip.
+        let tw = frame.measure(badge_font, cur.label);
+        let pill_w = tw + 14.0;
+        let pill_h = 20.0;
+        let mut pill_x = cx + 11.0;
+        if pill_x + pill_w > lane_right - 4.0 {
+            pill_x = (cx - pill_w - 4.0).max(lane_x + 4.0);
+        }
+        let pill_y = (cy + 12.0).min(area.bottom() - pill_h - 4.0);
+        let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
+        // Subtle drop shadow
+        frame.rounded(
+            Rect::new(pill.x, pill.y + 1.5, pill.w, pill.h),
+            5.5,
+            Color::hex(0x000000).alpha(0.42 * a),
+        );
+        frame.rounded(pill, 5.5, cur.color.alpha(a));
+        outline(frame, pill, 5.5, 0.75, Color::hex(0xFFFFFF).alpha(0.22 * a), area);
+        text(
+            frame,
+            badge_font,
+            (pill.x + 7.0, pill.y + 3.5),
+            cur.label,
+            cur.text_color.alpha(a),
+            area,
+        );
+    }
+}
+
+/// Returns a cached anti-aliased RGBA cursor arrow bitmap for `fill` (computed once per color).
+fn cached_cursor_arrow(w: u32, h: u32, fill: Color) -> std::sync::Arc<Vec<u8>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u32, u32, u8, u8, u8), Arc<Vec<u8>>>>> = OnceLock::new();
+    let r = (fill.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (fill.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (fill.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let key = (w, h, r, g, b);
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+    let built = Arc::new(rasterize_cursor_arrow(w, h, fill));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(key, Arc::clone(&built));
+    }
+    built
+}
+
+/// Generates an anti-aliased RGBA cursor arrow bitmap (white border + colored fill).
+fn rasterize_cursor_arrow(w: u32, h: u32, fill: Color) -> Vec<u8> {
+    // Classic Figma/Editroom multiplayer pointer vertices in normalized [0..18] x [0..20] space.
+    let poly: [(f32, f32); 4] = [
+        (2.0, 2.0),
+        (4.6, 16.8),
+        (8.6, 12.6),
+        (15.2, 12.2),
+    ];
+    let scale_x = 18.0 / w as f32;
+    let scale_y = 20.0 / h as f32;
+    let fr = (fill.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fg = (fill.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fb = (fill.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for py in 0..h {
+        let y = (py as f32 + 0.5) * scale_y;
+        for px in 0..w {
+            let x = (px as f32 + 0.5) * scale_x;
+            let d = sd_polygon(x, y, &poly);
+            let idx = ((py * w + px) * 4) as usize;
+            // Inside fill (d < 0), crisp 1.15pt white stroke (0 <= d <= 1.15), AA ramp over 0.6pt.
+            if d < 1.8 {
+                let outer_a = (1.55 - d).clamp(0.0, 1.0);
+                let fill_t = (0.25 - d).clamp(0.0, 1.0);
+                let r = (255.0 * (1.0 - fill_t) + f32::from(fr) * fill_t).round() as u8;
+                let g = (255.0 * (1.0 - fill_t) + f32::from(fg) * fill_t).round() as u8;
+                let b = (255.0 * (1.0 - fill_t) + f32::from(fb) * fill_t).round() as u8;
+                let a = (outer_a * 255.0).round() as u8;
+                out[idx] = r;
+                out[idx + 1] = g;
+                out[idx + 2] = b;
+                out[idx + 3] = a;
+            }
+        }
+    }
+    out
+}
+
+/// Signed distance to a closed 2D polygon (negative inside, positive outside).
+fn sd_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
+    let n = verts.len();
+    let mut min_d2 = f32::MAX;
+    let mut inside = false;
+    for i in 0..n {
+        let (ax, ay) = verts[i];
+        let (bx, by) = verts[(i + 1) % n];
+        let ex = bx - ax;
+        let ey = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey).max(1e-6)).clamp(0.0, 1.0);
+        let dx = wx - ex * t;
+        let dy = wy - ey * t;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+        if ((ay > py) != (by > py)) && (px < (bx - ax) * (py - ay) / (by - ay) + ax) {
+            inside = !inside;
+        }
+    }
+    let dist = min_d2.sqrt();
+    if inside { -dist } else { dist }
 }
 
 // ——— The caption row (`TimelineCanvas.swift:1687`) ———
@@ -950,7 +1514,9 @@ fn draw_captions(
         let radius = 5.0f32.min(r.w * 0.5);
         let playing = head >= block.start && head < block.end;
 
-        let fill = if playing {
+        let fill = if block.selected {
+            pal.raised_c().mix(pal.accent_c(), 0.24)
+        } else if playing {
             pal.raised_c().mix(pal.accent_c(), 0.16)
         } else {
             pal.raised_c()
@@ -966,13 +1532,15 @@ fn draw_captions(
                     (r.x.max(lane_x) + 6.0, r.y + r.h * 0.5 - 7.0),
                     block.text,
                     block.lit,
-                    pal.text_dim_c(),
+                    if block.selected { pal.text_c() } else { pal.text_dim_c() },
                     pal.accent_c(),
                     area,
                 );
             });
         }
-        if playing {
+        if block.selected {
+            outline(frame, r, radius, 1.5, pal.text_c(), area);
+        } else if playing {
             outline(frame, r, radius, 1.0, pal.accent_c(), area);
         }
     }
@@ -1044,15 +1612,35 @@ fn draw_toolbar(p: &mut Painter<'_>, pal: Palette, w: f32, t: &Timeline<'_>) {
     tool_key(p, pal, 15.0, tray_y + 3.0, !t.tool_cut, LineIcon::CursorArrow);
     tool_key(p, pal, 47.0, tray_y + 3.0, t.tool_cut, LineIcon::Scissors);
 
-    // Snap / Sticky / Skim: a dot that lights in the accent, then the name.
+    // Snap / Sticky / Skim / Strip: a dot that lights in the accent, then the name.
     let chip_y = (TOOLBAR - 24.0) * 0.5;
     let mut x = 88.0;
     for (on, name) in [
         (t.snapping, t.lang.t("吸附", "Snap")),
         (t.sticky, t.lang.t("粘滞", "Sticky")),
         (t.skimming, t.lang.t("掠览", "Skim")),
+        (!t.flat_strip, t.lang.t("缩略", "Strip")),
     ] {
         x = toggle_chip(p, pal, x, chip_y, on, name) + 8.0;
+    }
+
+    // Active In/Out `RangeReadout` pill (`TimelinePanel.swift:120`) — click to clear.
+    if t.in_point.is_some() || t.out_point.is_some() {
+        let from = t.in_point.unwrap_or(0.0);
+        let to = t.out_point.unwrap_or(t.total_duration.max(from));
+        let span = (to - from).max(0.0);
+        let readout = format!(
+            "{} – {} ({}) ×",
+            short_time(from),
+            short_time(to),
+            short_time(span)
+        );
+        let rfont = mono_font(10.5);
+        let rw = p.measure(rfont, &readout) + 16.0;
+        let pill = Rect::new(x + 4.0, chip_y + 1.0, rw, 22.0);
+        p.rounded(pill, 6.0, pal.accent_c().alpha(0.16));
+        ring(p, pill, 6.0, 1.0, pal.accent_c().alpha(0.55));
+        p.text(rfont, (pill.x + 8.0, pill.y + 5.0), &readout, pal.accent_c());
     }
 
     // Split, Delete and close-gaps, on the right.
@@ -1127,9 +1715,11 @@ fn draw_ruler(
     pps: f32,
     scroll_offset: f32,
     ruler_top: f32,
+    fps: f32,
 ) {
     // A tick a second until one of them would crowd the ruler, then the next rung up.
-    let f = 1.0 / FPS;
+    let fps = if fps.is_finite() && fps > 1.0 { fps } else { FPS };
+    let f = 1.0 / fps;
     let steps: [(f32, i32); 20] = [
         (f, 1),
         (2.0 * f, 2),
@@ -1177,7 +1767,11 @@ fn draw_ruler(
                 Rect::new(px, ruler_top + RULER - 9.0, 1.0, 8.0),
                 pal.ink_at(0.28),
             );
-            let label = short_time(t);
+            let label = if major < 1.0 {
+                short_time_frames(t, fps)
+            } else {
+                short_time(t)
+            };
             if px + 5.0 + p.measure(font, &label) < lane_right {
                 p.text(font, (px + 5.0, label_top), label, pal.text_faint_c());
             }
@@ -1213,6 +1807,16 @@ fn short_time(t: f32) -> String {
     }
 }
 
+/// Frame-level ruler label (`0:01:15`) used when zoomed in past 1-second major ticks.
+fn short_time_frames(t: f32, fps: f32) -> String {
+    let fps_i = fps.round().max(1.0) as i32;
+    let total_frames = (t.max(0.0) * fps).round() as i32;
+    let secs = total_frames / fps_i;
+    let fr = total_frames % fps_i;
+    let (m, s) = (secs / 60, secs % 60);
+    format!("{m}:{s:02}:{fr:02}")
+}
+
 // ——— The track headers (`TimelinePanel.swift:470`-`813`) ———
 
 fn draw_header(
@@ -1221,9 +1825,10 @@ fn draw_header(
     t: &Timeline<'_>,
     track: &TrackHeader<'_>,
     y: f32,
+    rh: f32,
 ) {
     let audio = track.kind == ClipKind::Audio;
-    let cy = y + ROW_HEIGHT * 0.5;
+    let cy = y + rh * 0.5;
     let name_top = cy - 7.0;
     let off = if audio {
         track.muted
@@ -1305,7 +1910,7 @@ fn draw_header(
         track_level(t, track.name)
     };
     let bar_top = y + 8.0;
-    let bar_h = ROW_HEIGHT - 16.0;
+    let bar_h = (rh - 16.0).max(8.0);
     let segments = (bar_h / 3.0).max(1.0) as i32;
     for i in 0..segments {
         let fraction = (i as f32 + 0.5) / segments as f32;
@@ -1413,7 +2018,8 @@ fn draw_clip(
     let cut_right = right > lane_right;
     let x0 = left.max(lane_x) + if cut_left { 0.0 } else { 0.5 };
     let x1 = right.min(lane_right) - if cut_right { 0.0 } else { 0.5 };
-    let r = Rect::new(x0, row_y + 2.0, (x1 - x0).max(1.0), ROW_HEIGHT - 4.0);
+    let rh = effective_row_height(t);
+    let r = Rect::new(x0, row_y + 2.0, (x1 - x0).max(1.0), rh - 4.0);
     let radius = 7.0f32.min(r.w * 0.5);
 
     let base = if clip.offline {
@@ -1436,15 +2042,21 @@ fn draw_clip(
     frame.within(r, |frame| {
         match clip.kind {
             ClipKind::Video | ClipKind::Image => {
-                if !clip.offline {
+                if !clip.offline && !t.flat_strip {
                     draw_filmstrip(frame, t, r, clip, area);
                 }
             }
             ClipKind::Audio => draw_wave(frame, t, r, clip, lane_x, pps),
-            ClipKind::Solid => frame.rect(
-                Rect::new(r.x, r.y + r.h - 5.0, r.w, 5.0),
-                pal.clip_type(ClipKind::Solid),
-            ),
+            ClipKind::Solid => {
+                let col = clip
+                    .solid_color
+                    .map(|[r, g, b, a]| {
+                        Color::hex(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+                            .alpha(a as f32 / 255.0)
+                    })
+                    .unwrap_or_else(|| pal.clip_type(ClipKind::Solid));
+                frame.rect(Rect::new(r.x, r.y + r.h - 5.0, r.w, 5.0), col);
+            }
             ClipKind::Text => {}
         }
 
@@ -1458,8 +2070,16 @@ fn draw_clip(
     if r.w > 26.0 && r.h > 20.0 {
         let font = Font::ui(10.5).weight(FontWeight::SEMIBOLD);
         let mut label = String::from(clip.name);
-        if (clip.speed - 1.0).abs() > 0.001 {
+        if clip.freeze {
+            label.push_str("   Freeze");
+        } else if (clip.speed - 1.0).abs() > 0.001 {
             label.push_str(&format!("   {}%", (clip.speed * 100.0).round() as i32));
+        }
+        if clip.reversed {
+            label.push_str("   Rev");
+        }
+        if clip.graded {
+            label.push_str("   ●");
         }
         if clip.kind == ClipKind::Audio && clip.gain_db.abs() > 0.05 {
             label.push_str(&format!("   {}", format_db(clip.gain_db)));
@@ -1467,6 +2087,15 @@ fn draw_clip(
         let mut lx = r.x.max(0.0) + 8.0;
         if r.w > 36.0 && clip.fade_in > 0.0 {
             lx = lx.max(fade_handle_x(r, clip.fade_in, true, pps) + 10.0);
+        }
+        // Crisp vector chain-link icon when clip is linked to its companion V/A track
+        // (avoids missing Unicode glyphs like `⛓` on Windows Segoe UI).
+        if clip.linked && r.w > 46.0 {
+            let icon_col = pal.text_c().alpha(0.72);
+            let iy = r.y + 6.0;
+            outline(frame, Rect::new(lx, iy, 6.5, 4.2), 2.1, 1.1, icon_col, area);
+            outline(frame, Rect::new(lx + 4.5, iy, 6.5, 4.2), 2.1, 1.1, icon_col, area);
+            lx += 14.5;
         }
         let room = r.x + r.w - 8.0 - lx;
         let shown = fit(frame, font, &label, room);
@@ -1482,18 +2111,51 @@ fn draw_clip(
         _ => {}
     }
 
-    // Fades, over the picture: a dark wedge under a white curve (`:2009`).
-    if clip.fade_in > 0.0 {
-        draw_fade(frame, r, clip.fade_in * pps, true, area);
-    }
-    if clip.fade_out > 0.0 {
-        draw_fade(frame, r, clip.fade_out * pps, false, area);
+    // Incoming transition badge pill (`TL-032`).
+    if clip.transition_in > 0.01 && r.w > 12.0 {
+        let tw = (clip.transition_in * pps).clamp(10.0, r.w * 0.5);
+        let tr_rect = Rect::new(r.x, r.y + r.h - 14.0, tw, 12.0);
+        frame.rounded(tr_rect, 4.0, pal.accent_c().alpha(0.55));
     }
 
-    // The gain line across an audio clip (`:2036`).
-    if clip.kind == ClipKind::Audio && r.w > 8.0 && clip.gain_db.abs() > 0.05 {
+    // Fades, over the picture: a dark wedge under a white curve + draggable corner handles (`TL-029`).
+    if clip.fade_in > 0.0 {
+        draw_fade(frame, r, clip.fade_in * pps, true, clip.fade_in_curve, area);
+    }
+    if clip.fade_out > 0.0 {
+        draw_fade(frame, r, clip.fade_out * pps, false, clip.fade_out_curve, area);
+    }
+    // Only show a fade handle dot when that end actually has a fade (`TimelineCanvas.swift:2085`),
+    // so unset fade handles never hijack top-corner clip edge trims.
+    if r.w > 28.0 {
+        let handle_col = Color::hex(0xFFFFFF).alpha(if clip.selected { 0.9 } else { 0.6 });
+        if clip.fade_in > 0.0 {
+            let fi_x = fade_handle_x(r, clip.fade_in, true, pps);
+            frame.rounded(Rect::new(fi_x - 3.5, r.y + 3.0, 7.0, 7.0), 3.5, handle_col);
+        }
+        if clip.fade_out > 0.0 {
+            let fo_x = fade_handle_x(r, clip.fade_out, false, pps);
+            frame.rounded(Rect::new(fo_x - 3.5, r.y + 3.0, 7.0, 7.0), 3.5, handle_col);
+        }
+    }
+
+    // The gain line across an audio clip (`TL-030`): always visible on selected audio clips or non-zero gain.
+    if clip.kind == ClipKind::Audio && r.w > 8.0 && (clip.selected || clip.gain_db.abs() > 0.05) {
         let y = (r.y + gain_norm(clip.gain_db) * r.h).round() + 0.5;
-        frame.rect(Rect::new(r.x, y, r.w, 1.0), Color::hex(0xFFFFFF).alpha(0.5));
+        frame.rect(
+            Rect::new(r.x, y, r.w, if clip.selected { 1.5 } else { 1.0 }),
+            Color::hex(0xFFFFFF).alpha(if clip.selected { 0.8 } else { 0.5 }),
+        );
+    }
+
+    // Locked-track clips draw dimmed (`TimelineCanvas.swift:1503`).
+    if clip.locked {
+        frame.rect(r, pal.lane_c().alpha(0.55));
+    }
+
+    // Sticky-trim blocker highlight: coral-red wash + bold border (`TimelineCanvas.swift:trimBlockers`).
+    if clip.blocked {
+        frame.rect(r, Color::hex(0xE5484D).alpha(0.28));
     }
 
     // The artwork squares off the rounded corners of the fill; put them back before the edge goes
@@ -1501,7 +2163,9 @@ fn draw_clip(
     if radius > 0.5 {
         mask_corners(frame, r, radius, pal.lane_c());
     }
-    let (edge, width) = if clip.selected {
+    let (edge, width) = if clip.blocked {
+        (Color::hex(0xFF5A5F), 1.8)
+    } else if clip.selected {
         (pal.selection_c(), 1.5)
     } else {
         (pal.clip_stroke_c(), 1.0)
@@ -1784,11 +2448,21 @@ fn db_gain(db: f32) -> f32 {
 }
 
 /// `gainNorm` (`:378`): where 0 dB sits on an audio clip, 0.3 of its height down.
-fn gain_norm(db: f32) -> f32 {
+pub fn gain_norm(db: f32) -> f32 {
     if db >= 0.0 {
-        0.3 - (db / 12.0) * 0.2
+        (0.3 - (db / 12.0) * 0.2).clamp(0.1, 0.3)
     } else {
-        0.3 + (-db / 60.0) * 0.62
+        (0.3 + (-db / 60.0) * 0.62).clamp(0.3, 0.92)
+    }
+}
+
+/// Exact inverse of [`gain_norm`] so dragging the audio gain line stays locked to the pointer.
+pub fn gain_db_from_norm(norm: f32) -> f64 {
+    let n = norm.clamp(0.1, 0.92);
+    if n <= 0.3 {
+        (((0.3 - n) / 0.2) * 12.0) as f64
+    } else {
+        (-((n - 0.3) / 0.62) * 60.0) as f64
     }
 }
 
@@ -1802,8 +2476,15 @@ fn fade_handle_x(r: Rect, seconds: f32, fade_in: bool, pps: f32) -> f32 {
     x.clamp(r.x + 6.0, (r.x + r.w - 6.0).max(r.x + 6.0))
 }
 
-/// A fade: the darkening closed off under a white curve, sampled the way `drawClip` does (`:2009`).
-fn draw_fade(frame: &mut Frame<'_>, r: Rect, width: f32, fade_in: bool, area: Rect) {
+/// A fade: the darkening closed off under a white curve, sampling the clip's actual [`FadeCurve`].
+fn draw_fade(
+    frame: &mut Frame<'_>,
+    r: Rect,
+    width: f32,
+    fade_in: bool,
+    curve: crate::model::clip::FadeCurve,
+    area: Rect,
+) {
     if width <= 0.5 {
         return;
     }
@@ -1816,7 +2497,8 @@ fn draw_fade(frame: &mut Frame<'_>, r: Rect, width: f32, fade_in: bool, area: Re
     let mut x = from;
     while x < to {
         let n = ((x + 0.5 - edge) * dir / width).clamp(0.0, 1.0);
-        let y = r.y + r.h - smooth(n) * r.h;
+        let level = curve.apply(n as f64) as f32;
+        let y = r.y + r.h - level * r.h;
         let top = y.min(r.y + r.h);
         if top > r.y {
             frame.rect(
@@ -1833,19 +2515,14 @@ fn draw_fade(frame: &mut Frame<'_>, r: Rect, width: f32, fade_in: bool, area: Re
     let mut previous: Option<(f32, f32)> = None;
     for i in 0..=steps {
         let n = i as f32 / steps as f32;
-        let point = (edge + dir * n * width, r.y + r.h - smooth(n) * r.h);
+        let level = curve.apply(n as f64) as f32;
+        let point = (edge + dir * n * width, r.y + r.h - level * r.h);
         if let Some(last) = previous {
             shapes.push(Stroke::Line(last.0, last.1, point.0, point.1));
         }
         previous = Some(point);
     }
     frame.stroke(&shapes, 1.0, Color::hex(0xFFFFFF).alpha(0.85), area);
-}
-
-/// `FadeCurve.smooth` (`Project.swift:105`).
-fn smooth(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 // ——— The playhead and the scrollbars ———
@@ -1870,17 +2547,27 @@ fn draw_scale_bar(
     x: f32,
     top: f32,
     bottom: f32,
+    scroll_y: f32,
     layout: &Rows,
 ) {
-    frame.rect(Rect::new(x, top, ROW_SCALE, bottom - top), pal.bg_c());
-    frame.rect(Rect::new(x, top, 1.0, bottom - top), pal.stroke_c());
-    let thumb_top = top + 3.0;
-    let thumb_h = (layout.bottom - top - 3.0).clamp(28.0, (bottom - top - 6.0).max(28.0));
+    let track_h = (bottom - top).max(1.0);
+    frame.rect(Rect::new(x, top, ROW_SCALE, track_h), pal.bg_c());
+    frame.rect(Rect::new(x, top, 1.0, track_h), pal.stroke_c());
+    let content_h = (layout.bottom - (top - scroll_y)).max(track_h);
+    let max_scroll = (content_h - track_h).max(0.0);
+    let avail = (track_h - 6.0).max(28.0);
+    let thumb_h = (avail * (track_h / content_h).clamp(0.12, 1.0)).clamp(24.0, avail);
+    let frac = if max_scroll > 1e-3 {
+        (scroll_y / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let thumb_top = top + 3.0 + frac * (avail - thumb_h).max(0.0);
     let (thumb_x, thumb_w) = (x + 4.0, ROW_SCALE - 8.0);
     frame.rounded(
         Rect::new(thumb_x, thumb_top, thumb_w, thumb_h),
         thumb_w * 0.5,
-        pal.ink_at(0.07),
+        if max_scroll > 1e-3 { pal.ink_at(0.24) } else { pal.ink_at(0.07) },
     );
 }
 

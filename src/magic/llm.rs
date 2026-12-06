@@ -371,6 +371,15 @@ fn parse_edit(entry: &Value, project: &Project) -> Result<Edit, String> {
                 duration: number("duration").unwrap_or(0.5),
             })
         }
+        "grade" | "look" => Ok(Edit::Grade {
+            clip: clip("clip")?,
+            look: entry
+                .get("look")
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Warm film")
+                .to_owned(),
+        }),
         other => Err(format!("{other} is not something this editor does")),
     }
 }

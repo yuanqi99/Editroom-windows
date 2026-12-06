@@ -31,22 +31,26 @@ pub fn export(project: &Project) -> String {
     let rate = rate_of(project.fps);
     let _ = writeln!(
         xml,
-        "    <format id=\"r1\" name=\"FFVideoFormat{}x{}\" frameDuration=\"{}/{}\" width=\"{}\" height=\"{}\"/>",
+        "    <format id=\"r1\" name=\"FFVideoFormat{}x{}\" frameDuration=\"{}/{}s\" width=\"{}\" height=\"{}\"/>",
         width, height, rate.1, rate.0, width, height
     );
     let mut asset_ids: Vec<(crate::model::id::Uuid, usize)> = Vec::new();
     for (index, asset) in project.assets.iter().enumerate() {
         let id = index + 2;
         asset_ids.push((asset.id, id));
+        let has_video = if matches!(asset.kind, crate::model::project::MediaKind::Audio) {
+            "0"
+        } else {
+            "1"
+        };
+        let has_audio = if asset.has_audio { "1" } else { "0" };
         let _ = writeln!(
             xml,
-            "    <asset id=\"r{id}\" name=\"{}\" uid=\"{}\" src=\"{}\" duration=\"{}\" hasVideo=\"{}\" hasAudio=\"{}\">",
+            "    <asset id=\"r{id}\" name=\"{}\" uid=\"{}\" src=\"{}\" duration=\"{}\" hasVideo=\"{has_video}\" hasAudio=\"{has_audio}\">",
             escape(&asset.name),
             asset.id,
             file_url(&asset.url()),
             frames(asset.duration, project.fps),
-            !matches!(asset.kind, crate::model::project::MediaKind::Audio),
-            asset.has_audio
         );
         let _ = writeln!(
             xml,
@@ -73,83 +77,160 @@ pub fn export(project: &Project) -> String {
     );
     xml.push_str("          <spine>\n");
 
-    // The spine: every clip, in time order, on its track's lane. Video tracks are bottom-up in the
-    // model, so V1 is lane 1; audio tracks sit at lane 0 and below, as FCP does with connected
-    // clips (`FCPXMLExporter.swift`).
-    let mut clips: Vec<&crate::model::Clip> = project.clips.iter().collect();
-    clips.sort_by(|a, b| {
+    // Primary storyline = V1 clips; V2+ (positive lanes) and unlinked audio (negative lanes)
+    // attach as nested connected clips inside their covering spine item (`FCPXMLExporter.swift`).
+    // Linked Audio clips that mirror a Video clip of the same asset/time are deduplicated because
+    // the video `<asset-clip>` already carries its embedded audio.
+    let v1_id = project.video_tracks.first().map(|t| t.id);
+    let mut primary: Vec<&crate::model::Clip> = project
+        .clips
+        .iter()
+        .filter(|c| Some(c.track_id) == v1_id && c.kind != ClipKind::Text)
+        .collect();
+    primary.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let is_redundant_linked_audio = |clip: &crate::model::Clip| -> bool {
+        if clip.kind != ClipKind::Audio {
+            return false;
+        }
+        let Some(lid) = clip.link_id else {
+            return false;
+        };
+        project.clips.iter().any(|other| {
+            other.id != clip.id
+                && other.kind == ClipKind::Video
+                && other.link_id == Some(lid)
+                && other.asset_id == clip.asset_id
+                && (other.start - clip.start).abs() < 0.05
+                && (other.duration - clip.duration).abs() < 0.05
+        })
+    };
+
+    let mut connected: Vec<&crate::model::Clip> = project
+        .clips
+        .iter()
+        .filter(|c| {
+            !(Some(c.track_id) == v1_id && c.kind != ClipKind::Text)
+                && !is_redundant_linked_audio(c)
+        })
+        .collect();
+    connected.sort_by(|a, b| {
         lane_of(project, a)
             .cmp(&lane_of(project, b))
             .then(a.start.total_cmp(&b.start))
     });
-    let mut offset = 0.0_f64;
-    for clip in clips {
-        let lane = lane_of(project, clip);
-        if lane > 1 && clip.start > offset + 1e-6 {
-            // A gap has to be spelled out before a clip that starts late on its own lane.
-            let _ = writeln!(
-                xml,
-                "            <gap offset=\"{}\" duration=\"{}\" start=\"0s\"/>",
-                time(offset, project.fps),
-                frames(clip.start - offset, project.fps)
-            );
-            offset = clip.start;
+
+    // Build ordered spine segments: (start, end, Option<&Clip>)
+    let mut spine: Vec<(f64, f64, Option<&crate::model::Clip>)> = Vec::new();
+    let mut cursor = 0.0_f64;
+    for clip in primary {
+        if clip.start > cursor + 1e-4 {
+            spine.push((cursor, clip.start, None));
         }
-        let is_title = clip.kind == ClipKind::Text;
-        let asset = clip
-            .asset_id
-            .and_then(|id| project.asset(id))
-            .and_then(|asset| {
-                asset_ids
-                    .iter()
-                    .find(|(id, _)| *id == asset.id)
-                    .map(|(_, index)| *index)
-            });
-        let kind = match (is_title, asset) {
-            (true, _) => "title",
-            (false, Some(_)) => "asset-clip",
-            (false, None) => "gap",
-        };
-        match kind {
-            "asset-clip" => {
+        spine.push((clip.start, clip.end(), Some(clip)));
+        cursor = cursor.max(clip.end());
+    }
+    let total_dur = project.duration();
+    if total_dur > cursor + 1e-4 {
+        spine.push((cursor, total_dur, None));
+    }
+
+    let asset_ref = |clip: &crate::model::Clip| -> Option<usize> {
+        clip.asset_id.and_then(|aid| {
+            asset_ids
+                .iter()
+                .find(|(id, _)| *id == aid)
+                .map(|(_, idx)| *idx)
+        })
+    };
+
+    let write_connected = |xml: &mut String, seg_start: f64, seg_source: f64, children: &[&crate::model::Clip]| {
+        for child in children {
+            let lane = lane_of(project, child);
+            let child_offset = seg_source + (child.start - seg_start);
+            if child.kind == ClipKind::Text {
                 let _ = writeln!(
                     xml,
-                    "            <asset-clip name=\"{}\" ref=\"r{}\" offset=\"{}\" start=\"{}\" duration=\"{}\" lane=\"{}\" tcFormat=\"NDF\"/>",
-                    escape(&clip_name(project, clip)),
-                    asset.unwrap_or(2),
-                    time(clip.start, project.fps),
-                    frames(clip.source_start, project.fps),
-                    frames(clip.duration, project.fps),
-                    lane
+                    "              <title name=\"{}\" lane=\"{lane}\" offset=\"{}\" duration=\"{}\" tcFormat=\"NDF\">",
+                    escape(&child.text.string),
+                    time(child_offset, project.fps),
+                    frames(child.duration, project.fps),
+                );
+                xml.push_str("                <text><text-style ref=\"ts1\">");
+                xml.push_str(&escape(&child.text.string));
+                xml.push_str("</text-style></text>\n");
+                xml.push_str("              </title>\n");
+            } else if let Some(r) = asset_ref(child) {
+                let _ = writeln!(
+                    xml,
+                    "              <asset-clip name=\"{}\" ref=\"r{r}\" lane=\"{lane}\" offset=\"{}\" start=\"{}\" duration=\"{}\" tcFormat=\"NDF\"/>",
+                    escape(&clip_name(project, child)),
+                    time(child_offset, project.fps),
+                    frames(child.source_start, project.fps),
+                    frames(child.duration, project.fps),
                 );
             }
-            "title" => {
-                let _ = writeln!(
-                    xml,
-                    "            <title name=\"{}\" offset=\"{}\" duration=\"{}\" lane=\"{}\" tcFormat=\"NDF\">",
-                    escape(&clip.text.string),
-                    time(clip.start, project.fps),
-                    frames(clip.duration, project.fps),
-                    lane
-                );
-                xml.push_str(
-                    "              <text><text-style ref=\"ts1\">",
-                );
-                xml.push_str(&escape(&clip.text.string));
-                xml.push_str("</text-style></text>\n");
-                xml.push_str("            </title>\n");
+        }
+    };
+
+    let mut attached = vec![false; connected.len()];
+    for (seg_idx, &(seg_start, seg_end, clip_opt)) in spine.iter().enumerate() {
+        let is_last = seg_idx + 1 == spine.len();
+        let mut children: Vec<&crate::model::Clip> = Vec::new();
+        for (ci, child) in connected.iter().enumerate() {
+            if attached[ci] {
+                continue;
+            }
+            if (child.start >= seg_start - 1e-4 && child.start < seg_end - 1e-4) || is_last {
+                attached[ci] = true;
+                children.push(*child);
+            }
+        }
+        match clip_opt {
+            Some(clip) if asset_ref(clip).is_some() => {
+                let r = asset_ref(clip).unwrap_or(2);
+                if children.is_empty() {
+                    let _ = writeln!(
+                        xml,
+                        "            <asset-clip name=\"{}\" ref=\"r{r}\" offset=\"{}\" start=\"{}\" duration=\"{}\" tcFormat=\"NDF\"/>",
+                        escape(&clip_name(project, clip)),
+                        time(clip.start, project.fps),
+                        frames(clip.source_start, project.fps),
+                        frames(clip.duration, project.fps),
+                    );
+                } else {
+                    let _ = writeln!(
+                        xml,
+                        "            <asset-clip name=\"{}\" ref=\"r{r}\" offset=\"{}\" start=\"{}\" duration=\"{}\" tcFormat=\"NDF\">",
+                        escape(&clip_name(project, clip)),
+                        time(clip.start, project.fps),
+                        frames(clip.source_start, project.fps),
+                        frames(clip.duration, project.fps),
+                    );
+                    write_connected(&mut xml, clip.start, clip.source_start, &children);
+                    xml.push_str("            </asset-clip>\n");
+                }
             }
             _ => {
-                let _ = writeln!(
-                    xml,
-                    "            <gap offset=\"{}\" duration=\"{}\" lane=\"{}\"/>",
-                    time(clip.start, project.fps),
-                    frames(clip.duration, project.fps),
-                    lane
-                );
+                if children.is_empty() {
+                    let _ = writeln!(
+                        xml,
+                        "            <gap name=\"Gap\" offset=\"{}\" duration=\"{}\" start=\"0s\"/>",
+                        time(seg_start, project.fps),
+                        frames((seg_end - seg_start).max(0.0), project.fps),
+                    );
+                } else {
+                    let _ = writeln!(
+                        xml,
+                        "            <gap name=\"Gap\" offset=\"{}\" duration=\"{}\" start=\"0s\">",
+                        time(seg_start, project.fps),
+                        frames((seg_end - seg_start).max(0.0), project.fps),
+                    );
+                    write_connected(&mut xml, seg_start, 0.0, &children);
+                    xml.push_str("            </gap>\n");
+                }
             }
         }
-        offset = offset.max(clip.end());
     }
 
     xml.push_str("          </spine>\n");
@@ -201,11 +282,12 @@ fn rate_of(fps: f64) -> (i32, i32) {
     (fps.round().max(1.0) as i32, 1)
 }
 
-/// Seconds as FCP's rational time, in frames.
+/// Seconds as FCP's rational time, in frames (exact for NTSC rates like 30000/1001).
 fn frames(seconds: f64, fps: f64) -> String {
     let rate = rate_of(fps);
     let value = (seconds.max(0.0) * f64::from(rate.0) / f64::from(rate.1)).round() as i64;
-    format!("{value}/{}s", rate.0)
+    let num = value * i64::from(rate.1);
+    format!("{num}/{}s", rate.0)
 }
 
 /// A position on the timeline, in frames.

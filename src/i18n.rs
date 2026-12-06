@@ -22,6 +22,10 @@ impl Lang {
         }
     }
 
+    pub fn is_zh(self) -> bool {
+        matches!(self, Lang::Zh)
+    }
+
     /// Picks the localized string for `(zh, en)`.
     #[inline]
     pub fn t<'a>(self, zh: &'a str, en: &'a str) -> &'a str {

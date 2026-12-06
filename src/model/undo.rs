@@ -49,9 +49,8 @@ impl History {
     /// Runs `change` as one undoable step. The project is snapshotted first, then normalised, the
     /// way every edit in Swift ends in `Project.sanitize()`.
     pub fn mutate<R>(&mut self, project: &mut Project, change: impl FnOnce(&mut Project) -> R) -> R {
-        // A change while a drag is live ends the drag: its step is already on the stack.
-        self.live = None;
-        self.live_changed = None;
+        // A new unrelated edit commits any in-progress live drag first so its step isn't lost.
+        self.commit_live(project);
         self.past.push(project.clone());
         if self.past.len() > LIMIT {
             self.past.remove(0);
@@ -99,30 +98,52 @@ impl History {
     /// Folds the last step into the one before it, so a run of small edits undoes at once.
     /// (`EditorModel.swift:961`.)
     pub fn amend_last(&mut self, _project: &mut Project) {
-        if let Some(last) = self.past.pop() {
-            // The last snapshot becomes "how it was before the previous step", which is what the
-            // caller wants when it changes a value repeatedly from the same baseline.
-            if let Some(previous) = self.past.last_mut() {
-                *previous = last;
-            } else {
-                self.past.push(last);
-            }
+        if self.past.len() >= 2 {
+            // Discard the redundant intermediate snapshot, keeping the earlier baseline.
+            self.past.pop();
         }
     }
 
+    /// Cancels an in-progress live edit and restores the pre-drag snapshot without pushing undo.
+    pub fn discard_live(&mut self, project: &mut Project) -> bool {
+        self.live_changed = None;
+        if let Some(snapshot) = self.live.take() {
+            *project = snapshot;
+            return true;
+        }
+        false
+    }
+
     pub fn undo(&mut self, project: &mut Project) -> bool {
-        self.live = None;
-        let Some(previous) = self.past.pop() else {
+        self.commit_live(project);
+        let Some(mut previous) = self.past.pop() else {
             return false;
         };
+        // Preserve assets imported after the snapshot was taken, plus magic history (`EditorModel.swift:1020`).
+        for asset in &project.assets {
+            if !previous.assets.iter().any(|a| a.id == asset.id) {
+                previous.assets.push(asset.clone());
+            }
+        }
+        if project.magic_history.is_some() && previous.magic_history.is_none() {
+            previous.magic_history = project.magic_history.clone();
+        }
         self.future.push(std::mem::replace(project, previous));
         true
     }
 
     pub fn redo(&mut self, project: &mut Project) -> bool {
-        let Some(next) = self.future.pop() else {
+        let Some(mut next) = self.future.pop() else {
             return false;
         };
+        for asset in &project.assets {
+            if !next.assets.iter().any(|a| a.id == asset.id) {
+                next.assets.push(asset.clone());
+            }
+        }
+        if project.magic_history.is_some() && next.magic_history.is_none() {
+            next.magic_history = project.magic_history.clone();
+        }
         self.past.push(std::mem::replace(project, next));
         true
     }
@@ -146,6 +167,34 @@ impl Default for History {
 mod tests {
     use super::*;
     use crate::model::clip::{Clip, ClipKind};
+
+    #[test]
+    fn undo_finishes_an_in_progress_edit_before_reverting_it() {
+        let mut project = with_a_clip();
+        let mut history = History::new();
+        let old = project.clips[0].start;
+        history.begin_live(&project);
+        project.clips[0].start = old + 1.0;
+        assert!(history.undo(&mut project));
+        assert_eq!(project.clips[0].start, old);
+        assert!(history.redo(&mut project));
+        assert_eq!(project.clips[0].start, old + 1.0);
+    }
+
+    #[test]
+    fn an_unrelated_edit_keeps_the_previous_live_step() {
+        let mut project = with_a_clip();
+        let mut history = History::new();
+        let width = project.width;
+        history.begin_live(&project);
+        project.width = 1280;
+        history.mutate(&mut project, |p| p.height = 720);
+        assert_eq!(history.undo_depth(), 2);
+        assert!(history.undo(&mut project));
+        assert_eq!(project.width, 1280);
+        assert!(history.undo(&mut project));
+        assert_eq!(project.width, width);
+    }
 
     fn with_a_clip() -> Project {
         let mut project = Project::default();

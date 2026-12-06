@@ -65,6 +65,28 @@ impl MediaInfo {
     }
 }
 
+/// Detects whether the video stream in `path` uses an HDR transfer curve (PQ / HLG) (`EN-051`).
+pub fn is_hdr(path: &Path) -> bool {
+    let Ok(output) = Command::new(ffprobe())
+        .args([
+            "-v",
+            "quiet",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_transfer,color_primaries",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    text.contains("smpte2084") || text.contains("arib-std-b67") || text.contains("bt2020")
+}
+
 /// Probes `path` with ffprobe.
 pub fn probe(path: &Path) -> Result<MediaInfo, ProbeError> {
     let output = Command::new(ffprobe())
@@ -145,14 +167,22 @@ pub fn parse_probe(path: &Path, json: &Value) -> Result<MediaInfo, ProbeError> {
         })
         .unwrap_or(0.0);
 
-    let width = video
+    let raw_width = video
         .and_then(|stream| stream.get("width"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let height = video
+    let raw_height = video
         .and_then(|stream| stream.get("height"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    // Honour display-matrix / tag rotation (±90°/±270° portrait phone footage) so probe
+    // dimensions match FFmpeg's auto-rotated output (`MediaStore.swift:354-382`).
+    let rotation = video.map(stream_rotation_degrees).unwrap_or(0);
+    let (width, height) = if rotation.abs() % 180 == 90 {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
+    };
     let fps = video
         .and_then(|stream| stream.get("avg_frame_rate").or_else(|| stream.get("r_frame_rate")))
         .and_then(Value::as_str)
@@ -178,6 +208,56 @@ pub fn parse_probe(path: &Path, json: &Value) -> Result<MediaInfo, ProbeError> {
         fps,
         has_audio,
     })
+}
+
+/// Extracts clockwise/counter-clockwise rotation degrees from ffprobe `side_data_list` or `tags.rotate`.
+fn stream_rotation_degrees(stream: &Value) -> i64 {
+    if let Some(sides) = stream.get("side_data_list").and_then(Value::as_array) {
+        for sd in sides {
+            if let Some(rot) = sd.get("rotation") {
+                if let Some(n) = rot.as_i64() {
+                    return n;
+                }
+                if let Some(f) = rot.as_f64() {
+                    return f.round() as i64;
+                }
+                if let Some(s) = rot.as_str()
+                    && let Ok(f) = s.trim().parse::<f64>()
+                {
+                    return f.round() as i64;
+                }
+            }
+        }
+    }
+    if let Some(rot) = stream.get("tags").and_then(|t| t.get("rotate")) {
+        if let Some(n) = rot.as_i64() {
+            return n;
+        }
+        if let Some(s) = rot.as_str()
+            && let Ok(f) = s.trim().parse::<f64>()
+        {
+            return f.round() as i64;
+        }
+    }
+    0
+}
+
+/// Cached `is_hdr` check per file path so live preview tone-mapping never spawns ffprobe per frame.
+pub fn is_hdr_cached(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = map.lock()
+        && let Some(&cached) = g.get(path)
+    {
+        return cached;
+    }
+    let val = is_hdr(path);
+    if let Ok(mut g) = map.lock() {
+        g.insert(path.to_path_buf(), val);
+    }
+    val
 }
 
 /// `30000/1001` to `29.97`.

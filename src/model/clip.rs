@@ -566,6 +566,111 @@ impl ClipTransform {
     pub fn is_identity(self) -> bool {
         self == ClipTransform::default()
     }
+
+    pub fn is_animated(self) -> bool {
+        self.zoom.is_some() || self.x_move.is_some() || self.y_move.is_some()
+    }
+
+    /// Shifts animated move points when a clip's head is trimmed by `delta` seconds.
+    pub fn shift(&mut self, delta: f64, duration: f64) {
+        if delta.abs() <= 1e-9 {
+            return;
+        }
+        if let Some(z) = self.zoom.as_mut() {
+            z.p1 -= delta;
+            z.p2 -= delta;
+            z.p3 -= delta;
+            z.p4 -= delta;
+        }
+        if let Some(xm) = self.x_move.as_mut() {
+            xm.p1 -= delta;
+            xm.p2 -= delta;
+            xm.p3 -= delta;
+            xm.p4 -= delta;
+        }
+        if let Some(ym) = self.y_move.as_mut() {
+            ym.p1 -= delta;
+            ym.p2 -= delta;
+            ym.p3 -= delta;
+            ym.p4 -= delta;
+        }
+        self.fit(duration);
+    }
+
+    /// Keeps animated move points ordered inside `0..=duration` (`ZoomMove.swift`).
+    pub fn fit(&mut self, duration: f64) {
+        let dur = duration.max(0.01);
+        let clamp4 = |p1: &mut f64, p2: &mut f64, p3: &mut f64, p4: &mut f64| {
+            *p1 = p1.clamp(0.0, dur);
+            *p2 = p2.clamp(*p1, dur);
+            *p3 = p3.clamp(*p2, dur);
+            *p4 = p4.clamp(*p3, dur);
+        };
+        if let Some(z) = self.zoom.as_mut() {
+            clamp4(&mut z.p1, &mut z.p2, &mut z.p3, &mut z.p4);
+        }
+        if let Some(xm) = self.x_move.as_mut() {
+            clamp4(&mut xm.p1, &mut xm.p2, &mut xm.p3, &mut xm.p4);
+        }
+        if let Some(ym) = self.y_move.as_mut() {
+            clamp4(&mut ym.p1, &mut ym.p2, &mut ym.p3, &mut ym.p4);
+        }
+    }
+
+    /// Evaluates `(scale, x, y)` at `local_t` seconds from the clip's start (`ZoomMove.swift`).
+    pub fn at(self, local_t: f64) -> (f64, f64, f64) {
+        let ease = |u: f64, smooth: bool| {
+            let u = u.clamp(0.0, 1.0);
+            if smooth { u * u * (3.0 - 2.0 * u) } else { u }
+        };
+        let eval_curve = |mode: ZoomMode, p1: f64, p2: f64, p3: f64, p4: f64, smooth: bool| -> f64 {
+            match mode {
+                ZoomMode::ZoomIn => {
+                    if local_t <= p1 { 0.0 }
+                    else if local_t >= p2 || (p2 - p1).abs() < 1e-6 { 1.0 }
+                    else { ease((local_t - p1) / (p2 - p1), smooth) }
+                }
+                ZoomMode::ZoomOut => {
+                    if local_t <= p3 { 1.0 }
+                    else if local_t >= p4 || (p4 - p3).abs() < 1e-6 { 0.0 }
+                    else { 1.0 - ease((local_t - p3) / (p4 - p3), smooth) }
+                }
+                ZoomMode::InOut => {
+                    if local_t <= p1 { 0.0 }
+                    else if local_t < p2 && (p2 - p1).abs() >= 1e-6 {
+                        ease((local_t - p1) / (p2 - p1), smooth)
+                    } else if local_t <= p3 {
+                        1.0
+                    } else if local_t < p4 && (p4 - p3).abs() >= 1e-6 {
+                        1.0 - ease((local_t - p3) / (p4 - p3), smooth)
+                    } else {
+                        0.0
+                    }
+                }
+            }
+        };
+        let base_scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let scale = if let Some(z) = self.zoom {
+            let from = z.from.unwrap_or(1.0).clamp(0.05, 10.0);
+            let k = eval_curve(z.mode, z.p1, z.p2, z.p3, z.p4, z.smooth);
+            from + (base_scale - from) * k
+        } else {
+            base_scale
+        };
+        let x = if let Some(xm) = self.x_move {
+            let k = eval_curve(xm.mode, xm.p1, xm.p2, xm.p3, xm.p4, xm.smooth);
+            xm.from + (self.x - xm.from) * k
+        } else {
+            self.x
+        };
+        let y = if let Some(ym) = self.y_move {
+            let k = eval_curve(ym.mode, ym.p1, ym.p2, ym.p3, ym.p4, ym.smooth);
+            ym.from + (self.y - ym.from) * k
+        } else {
+            self.y
+        };
+        (scale, x, y)
+    }
 }
 
 /// A four-point speed curve, in source seconds. (`SpeedRamp.swift:7`.)
@@ -676,6 +781,9 @@ pub struct Clip {
     /// Ties a video clip to its detached audio.
     #[serde(rename = "linkID", default, skip_serializing_if = "Option::is_none")]
     pub link_id: Option<Uuid>,
+    /// The video's source sound has its own clip and stays separate after unlinking.
+    #[serde(rename = "audioSeparated", default, skip_serializing_if = "Option::is_none")]
+    pub audio_separated: Option<bool>,
     /// The fill of a solid clip.
     #[serde(default = "clip_colour")]
     pub color: Rgba,
@@ -735,6 +843,7 @@ impl Clip {
             fade_out_curve: None,
             gain_db: 0.0,
             link_id: None,
+            audio_separated: None,
             color: clip_colour(),
             text: TextStyle::default(),
             grade: None,

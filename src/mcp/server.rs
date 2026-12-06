@@ -51,17 +51,36 @@ impl From<std::io::Error> for McpError {
 /// `project_path` is the `.room` file this process owns for as long as it runs — `--mcp
 /// <project.room>`. Without one, an empty project is served and nothing is written to disk.
 pub fn serve(project_path: Option<PathBuf>) -> Result<(), McpError> {
+    let live_bridge = project_path.is_none();
     let mut session = EditorSession::open(project_path).map_err(McpError::Project)?;
     eprintln!(
-        "editroom mcp: {} tools on stdin/stdout",
-        tools::tool_table().len()
+        "editroom mcp: {} tools on stdin/stdout{}",
+        tools::tool_table().len(),
+        if live_bridge {
+            " (bridging to live GUI on 127.0.0.1:47920 when open)"
+        } else {
+            ""
+        }
     );
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
         let line = line?;
-        let Some(reply) = dispatch(&mut session, &line) else {
+        if line.trim().is_empty() {
+            continue;
+        }
+        // When launched without a file path (`editroom --mcp`), forward to the running GUI's
+        // embedded HTTP MCP server first (`MCPBridge.swift`), falling back to the headless session.
+        let reply = if live_bridge {
+            match crate::mcp::http::forward_to_live_gui(&line) {
+                Some(live_reply) => live_reply,
+                None => dispatch(&mut session, &line),
+            }
+        } else {
+            dispatch(&mut session, &line)
+        };
+        let Some(reply) = reply else {
             continue;
         };
         stdout.write_all(reply.as_bytes())?;
