@@ -1,0 +1,2153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Editroom for Windows — Pure-Rust Native Video Editor with Live MCP</title>
+  <meta name="description" content="Unofficial native Windows port of Editroom in pure Rust (~8.8 MB, zero Electron). Multi-track timeline, 58 live MCP tools, 8-color concurrent AI cursors, and two-pass -14 LUFS export.">
+  <meta property="og:title" content="Editroom for Windows">
+  <meta property="og:description" content="Pure-Rust native Windows video editor built for AI agents and human fine-tuning. ~8.8 MB single binary, 58 live MCP tools, multi-color concurrent AI cursors.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://yuanqi99.github.io/Editroom-windows/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 96 96' fill='none'%3E%3Crect x='4' y='4' width='88' height='88' rx='22' fill='%23121216' stroke='%232B2B34' stroke-width='2'/%3E%3Crect x='18' y='24' width='60' height='14' rx='4' fill='%232A2A34'/%3E%3Crect x='18' y='24' width='26' height='14' rx='4' fill='%23FF5A36'/%3E%3Crect x='48' y='24' width='30' height='14' rx='4' fill='%233B82F6'/%3E%3Crect x='18' y='44' width='60' height='12' rx='4' fill='%2323232C'/%3E%3Crect x='28' y='44' width='36' height='12' rx='4' fill='%2310A37F'/%3E%3Crect x='18' y='62' width='60' height='10' rx='3' fill='%2323232C'/%3E%3Crect x='18' y='62' width='46' height='10' rx='3' fill='%237C5CFF'/%3E%3Crect x='45' y='16' width='3' height='64' rx='1.5' fill='%23FF5A36'/%3E%3Cpath d='M41.5 16H51.5L48.2 22.5H44.8L41.5 16Z' fill='%23FF5A36'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #09090c;
+      --bg-elevated: #111116;
+      --bg-well: #16161d;
+      --bg-hover: #1d1d26;
+      --line: #23232e;
+      --line-strong: #343444;
+      --ink: #f3f3f6;
+      --ink-muted: #9b9ba9;
+      --ink-dim: #6c6c7a;
+      --accent: #ff5a36;
+      --accent-hover: #ff6e4e;
+      --accent-soft: rgba(255, 90, 54, 0.12);
+      --green: #10a37f;
+      --claude: #e07352;
+      --gemini: #7c5cff;
+      --sky: #2f9bff;
+      --amber: #f59e0b;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", sans-serif;
+      --mono: "JetBrains Mono", "Cascadia Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.55;
+      scroll-behavior: smooth;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 460px at 50% -120px, rgba(255, 90, 54, 0.08), transparent 70%),
+        var(--bg);
+      color: var(--ink);
+      overflow-x: hidden;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .container {
+      width: min(1160px, calc(100% - 40px));
+      margin: 0 auto;
+    }
+
+    /* Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(9, 9, 12, 0.84);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      font-weight: 600;
+      font-size: 0.96rem;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+
+    .brand-tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--ink-muted);
+      padding: 2px 7px;
+      border: 1px solid var(--line-strong);
+      border-radius: 999px;
+      font-weight: 500;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 0.9rem;
+      color: var(--ink-muted);
+    }
+
+    .nav-links a:hover { color: var(--ink); }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .lang-toggle {
+      display: inline-flex;
+      background: var(--bg-elevated);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+    }
+
+    .lang-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 0.78rem;
+      padding: 4px 9px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+
+    .lang-btn.active {
+      background: var(--bg-hover);
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .btn-ghost-sm {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--bg-elevated);
+      font-size: 0.84rem;
+      color: var(--ink);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+
+    .btn-ghost-sm:hover {
+      border-color: var(--line-strong);
+      background: var(--bg-hover);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 58px 0 38px;
+    }
+
+    .hero-head {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.85fr);
+      gap: 32px;
+      align-items: end;
+      margin-bottom: 34px;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(2.15rem, 4.6vw, 3.65rem);
+      font-weight: 650;
+      line-height: 1.08;
+      letter-spacing: -0.032em;
+      color: var(--ink);
+    }
+
+    .hero-lead {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 1.02rem;
+      line-height: 1.65;
+      max-width: 48ch;
+    }
+
+    .hero-cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 22px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 18px;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 0.94rem;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 140ms ease, transform 140ms ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary .meta-pill {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 500;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.22);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 16px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      color: var(--ink);
+      font-weight: 500;
+      font-size: 0.92rem;
+      border: 1px solid var(--line-strong);
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+
+    .btn-secondary:hover {
+      background: var(--bg-hover);
+      border-color: #46465c;
+    }
+
+    .prereq-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px 7px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--bg-elevated);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+    }
+
+    .prereq-inline code {
+      color: var(--ink);
+    }
+
+    .copy-mini {
+      border: 1px solid var(--line-strong);
+      background: var(--bg-well);
+      color: var(--ink-muted);
+      font-family: var(--sans);
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+    }
+
+    .copy-mini:hover {
+      color: var(--ink);
+      border-color: #4a4a60;
+      background: var(--bg-hover);
+    }
+
+    /* Signature Interactive NLE Console */
+    .nle-stage {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-lg);
+      background: #0d0d11;
+      overflow: hidden;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.52);
+    }
+
+    .nle-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: #131319;
+      border-bottom: 1px solid var(--line);
+      font-size: 0.8rem;
+    }
+
+    .nle-chrome-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .window-dots {
+      display: inline-flex;
+      gap: 6px;
+    }
+
+    .window-dots span {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #2c2c38;
+    }
+
+    .project-tab {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      color: var(--ink);
+      background: var(--bg-well);
+      border: 1px solid var(--line);
+      padding: 3px 10px;
+      border-radius: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mcp-live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: #8ee6cc;
+      background: rgba(16, 163, 127, 0.11);
+      border: 1px solid rgba(16, 163, 127, 0.34);
+      padding: 3px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .mcp-live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    .nle-upper {
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      border-bottom: 1px solid var(--line);
+      min-height: 230px;
+    }
+
+    .nle-prompt-rail {
+      border-right: 1px solid var(--line);
+      background: #101015;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .rail-heading {
+      font-size: 0.76rem;
+      color: var(--ink-dim);
+      font-weight: 500;
+      margin-bottom: 2px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .scenario-btn {
+      text-align: left;
+      width: 100%;
+      border: 1px solid var(--line);
+      background: var(--bg-elevated);
+      border-radius: 7px;
+      padding: 9px 11px;
+      cursor: pointer;
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+
+    .scenario-btn:hover {
+      border-color: var(--line-strong);
+      background: var(--bg-hover);
+    }
+
+    .scenario-btn.active {
+      border-color: var(--accent);
+      background: rgba(255, 90, 54, 0.09);
+    }
+
+    .scenario-title {
+      display: block;
+      font-size: 0.83rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 2px;
+    }
+
+    .scenario-sub {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      color: var(--ink-muted);
+    }
+
+    /* Monitor Viewport */
+    .nle-monitor-wrap {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px 18px 12px;
+      background:
+        linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        #0a0a0e;
+      background-size: 24px 24px;
+    }
+
+    .monitor-stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 168px;
+      position: relative;
+    }
+
+    .monitor-frame {
+      position: relative;
+      width: 288px;
+      height: 162px;
+      border-radius: 7px;
+      border: 1px solid #353545;
+      background: linear-gradient(135deg, #161822 0%, #1c1927 52%, #131b24 100%);
+      overflow: hidden;
+      transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1), height 320ms cubic-bezier(0.22, 1, 0.36, 1), background 320ms ease;
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+    }
+
+    .monitor-frame.portrait {
+      width: 108px;
+      height: 176px;
+    }
+
+    .monitor-frame.graded {
+      background: linear-gradient(135deg, #251a14 0%, #1d141b 55%, #111820 100%);
+    }
+
+    .monitor-video-card {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 12px;
+      transition: inset 320ms ease, border-radius 320ms ease, box-shadow 320ms ease;
+    }
+
+    .monitor-frame.framed .monitor-video-card {
+      inset: 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: linear-gradient(140deg, #2b211a, #1b1725);
+      box-shadow: 0 12px 24px rgba(0, 0, 0, 0.65);
+    }
+
+    .monitor-hud-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--mono);
+      font-size: 0.64rem;
+      color: rgba(243, 243, 246, 0.72);
+    }
+
+    .monitor-badge {
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(9, 9, 12, 0.68);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .monitor-title-overlay {
+      align-self: center;
+      text-align: center;
+      padding: 5px 10px;
+      border-radius: 5px;
+      border: 1px dashed rgba(255, 255, 255, 0.42);
+      background: rgba(12, 12, 18, 0.58);
+      font-weight: 600;
+      font-size: 0.82rem;
+      letter-spacing: -0.01em;
+      color: #fff;
+      transition: opacity 220ms ease, transform 220ms ease;
+    }
+
+    .monitor-frame.portrait .monitor-title-overlay {
+      font-size: 0.68rem;
+      padding: 4px 6px;
+    }
+
+    .monitor-remotion-pill {
+      position: absolute;
+      right: 10px;
+      top: 32px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(124, 92, 255, 0.25);
+      border: 1px solid rgba(124, 92, 255, 0.75);
+      font-family: var(--mono);
+      font-size: 0.63rem;
+      color: #dcd4ff;
+      opacity: 0;
+      transform: translateY(-6px);
+      transition: opacity 260ms ease, transform 260ms ease;
+    }
+
+    .monitor-frame.has-remotion .monitor-remotion-pill {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .monitor-captions {
+      text-align: center;
+      font-size: 0.72rem;
+      font-weight: 600;
+      background: rgba(9, 9, 12, 0.72);
+      padding: 3px 8px;
+      border-radius: 4px;
+      align-self: center;
+      color: #d8d8e2;
+    }
+
+    .monitor-captions .word-hi {
+      color: #ffcf5c;
+    }
+
+    .monitor-transport {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-muted);
+    }
+
+    .transport-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .play-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid var(--line-strong);
+      background: var(--bg-elevated);
+      color: var(--ink);
+      cursor: pointer;
+    }
+
+    .play-toggle:hover { background: var(--bg-hover); }
+
+    .mcp-ticker {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 420px;
+    }
+
+    .mcp-ticker strong {
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    /* Timeline Surface */
+    .nle-timeline {
+      position: relative;
+      background: #0e0e13;
+      padding: 0 0 12px;
+      user-select: none;
+    }
+
+    .ruler-row {
+      display: grid;
+      grid-template-columns: 78px minmax(0, 1fr);
+      height: 26px;
+      border-bottom: 1px solid var(--line);
+      background: #121218;
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      color: var(--ink-dim);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ruler-corner {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-right: 1px solid var(--line);
+      color: var(--ink-muted);
+    }
+
+    .ruler-ticks {
+      position: relative;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 14px;
+    }
+
+    .tracks-area {
+      position: relative;
+    }
+
+    .track-row {
+      display: grid;
+      grid-template-columns: 78px minmax(0, 1fr);
+      height: 36px;
+      border-bottom: 1px solid rgba(35, 35, 46, 0.7);
+    }
+
+    .track-row:last-child { border-bottom: 0; }
+
+    .track-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      border-right: 1px solid var(--line);
+      background: #111117;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--ink-muted);
+    }
+
+    .track-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+    }
+
+    .track-lane {
+      position: relative;
+      overflow: hidden;
+      background: #0d0d12;
+    }
+
+    .clip {
+      position: absolute;
+      top: 5px;
+      height: 26px;
+      border-radius: 5px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.71rem;
+      font-family: var(--mono);
+      color: #f6f6f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      transition: left 420ms cubic-bezier(0.22, 1, 0.36, 1),
+                  width 420ms cubic-bezier(0.22, 1, 0.36, 1),
+                  opacity 280ms ease,
+                  background 280ms ease;
+    }
+
+    .clip-title { background: rgba(255, 90, 54, 0.28); border-color: rgba(255, 90, 54, 0.62); }
+    .clip-motion { background: rgba(124, 92, 255, 0.28); border-color: rgba(124, 92, 255, 0.65); }
+    .clip-video { background: rgba(47, 155, 255, 0.23); border-color: rgba(47, 155, 255, 0.56); }
+    .clip-voice { background: rgba(16, 163, 127, 0.23); border-color: rgba(16, 163, 127, 0.56); }
+    .clip-bgm { background: rgba(245, 158, 11, 0.19); border-color: rgba(245, 158, 11, 0.52); }
+
+    .duck-badge {
+      margin-left: auto;
+      font-size: 0.64rem;
+      color: #ffd38a;
+      opacity: 0.9;
+    }
+
+    /* Playhead */
+    .playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 34%;
+      width: 2px;
+      background: var(--accent);
+      pointer-events: none;
+      z-index: 6;
+    }
+
+    .playhead::before {
+      content: "";
+      position: absolute;
+      top: -1px;
+      left: -5px;
+      width: 12px;
+      height: 9px;
+      background: var(--accent);
+      clip-path: polygon(0 0, 100% 0, 50% 100%);
+    }
+
+    /* Multi-color Concurrent AI Cursors */
+    .ai-cursors-layer {
+      position: absolute;
+      top: 26px;
+      bottom: 12px;
+      left: 78px;
+      right: 0;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .ai-cursor {
+      position: absolute;
+      transform: translate(-2px, -2px);
+      transition: left 620ms cubic-bezier(0.22, 1, 0.36, 1), top 620ms cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: left, top;
+    }
+
+    .ai-cursor svg {
+      display: block;
+      filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.65));
+    }
+
+    .ai-cursor-tag {
+      position: absolute;
+      left: 13px;
+      top: 12px;
+      font-family: var(--mono);
+      font-size: 0.66rem;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+    }
+
+    .cursor-chatgpt .ai-cursor-tag { background: #10a37f; color: #041b14; }
+    .cursor-claude .ai-cursor-tag { background: #e07352; color: #1b0a05; }
+    .cursor-gemini .ai-cursor-tag { background: #7c5cff; color: #ffffff; }
+    .cursor-local .ai-cursor-tag { background: #f4f4f6; color: #09090c; }
+
+    /* Spec Strip */
+    .spec-rail {
+      margin: 26px 0 72px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+
+    .spec-cell {
+      padding: 18px 16px;
+      border-right: 1px solid var(--line);
+    }
+
+    .spec-cell:last-child { border-right: 0; }
+
+    .spec-val {
+      font-family: var(--mono);
+      font-size: 1.25rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .spec-label {
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+
+    /* Section Headers */
+    .section {
+      padding: 0 0 84px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 28px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: clamp(1.5rem, 2.8vw, 2.05rem);
+      font-weight: 620;
+      letter-spacing: -0.025em;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 0.94rem;
+      max-width: 52ch;
+    }
+
+    /* MCP Setup Section */
+    .mcp-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+      gap: 28px;
+      align-items: start;
+    }
+
+    .mcp-steps {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .mcp-step {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg-elevated);
+    }
+
+    .mcp-step h3 {
+      margin: 0 0 4px;
+      font-size: 0.98rem;
+      font-weight: 600;
+    }
+
+    .mcp-step p {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--ink-muted);
+    }
+
+    .cursor-legend {
+      margin-top: 22px;
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+    }
+
+    .cursor-legend-title {
+      font-size: 0.84rem;
+      font-weight: 600;
+      margin: 0 0 10px;
+    }
+
+    .legend-swatches {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .swatch {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--bg-well);
+      border: 1px solid var(--line);
+      color: var(--ink-muted);
+    }
+
+    .swatch i {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .legend-note {
+      margin: 0;
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+
+    .legend-note code {
+      font-family: var(--mono);
+      font-size: 0.77rem;
+      color: var(--ink);
+      background: var(--bg-well);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    .code-console {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-md);
+      background: #0d0d12;
+      overflow: hidden;
+    }
+
+    .code-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #131319;
+      border-bottom: 1px solid var(--line);
+      flex-wrap: wrap;
+    }
+
+    .tab-group {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .code-tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 0.8rem;
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .code-tab.active {
+      background: var(--bg-well);
+      border-color: var(--line-strong);
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .copy-code-btn {
+      border: 1px solid var(--line-strong);
+      background: var(--bg-elevated);
+      color: var(--ink);
+      font-size: 0.78rem;
+      padding: 5px 11px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .copy-code-btn:hover { background: var(--bg-hover); }
+
+    .code-body {
+      margin: 0;
+      padding: 18px 18px 20px;
+      font-family: var(--mono);
+      font-size: 0.83rem;
+      line-height: 1.65;
+      color: #e4e4ec;
+      overflow-x: auto;
+      min-height: 196px;
+    }
+
+    .code-path-bar {
+      padding: 8px 18px;
+      border-top: 1px solid var(--line);
+      background: #111116;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--ink-dim);
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Capabilities Ledger (Structured Studio Index, Not Card Soup) */
+    .ledger {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      border-top: 1px solid var(--line);
+      border-left: 1px solid var(--line);
+    }
+
+    .ledger-item {
+      padding: 26px 26px 28px;
+      border-right: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      background: rgba(17, 17, 22, 0.45);
+    }
+
+    .ledger-index {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--ink-dim);
+      margin-bottom: 10px;
+    }
+
+    .ledger-item h3 {
+      margin: 0 0 10px;
+      font-size: 1.08rem;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+
+    .ledger-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 0.9rem;
+      color: var(--ink-muted);
+    }
+
+    .ledger-list li {
+      position: relative;
+      padding-left: 15px;
+    }
+
+    .ledger-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0.62em;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--line-strong);
+    }
+
+    .ledger-list code {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--ink);
+    }
+
+    /* Hybrid Remotion + Editroom Stack */
+    .hybrid-panel {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+      gap: 32px;
+      padding: 28px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-elevated);
+      align-items: center;
+    }
+
+    .hybrid-copy h3 {
+      margin: 0 0 10px;
+      font-size: 1.32rem;
+      font-weight: 620;
+      letter-spacing: -0.02em;
+    }
+
+    .hybrid-copy p {
+      margin: 0 0 14px;
+      color: var(--ink-muted);
+      font-size: 0.93rem;
+    }
+
+    .layer-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .layer-bar {
+      display: grid;
+      grid-template-columns: 52px minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: center;
+      padding: 11px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #0e0e13;
+    }
+
+    .layer-code {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 3px 0;
+      text-align: center;
+      border-radius: 5px;
+    }
+
+    .layer-v3 { background: rgba(255, 90, 54, 0.2); color: #ff8c72; }
+    .layer-v2 { background: rgba(124, 92, 255, 0.22); color: #b7a6ff; }
+    .layer-v1 { background: rgba(47, 155, 255, 0.2); color: #7bc1ff; }
+    .layer-a1 { background: rgba(16, 163, 127, 0.2); color: #6be2be; }
+
+    .layer-desc {
+      font-size: 0.87rem;
+      color: var(--ink);
+    }
+
+    .layer-owner {
+      font-family: var(--mono);
+      font-size: 0.73rem;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* Footer & Honest Notice */
+    .notice-band {
+      padding: 22px 24px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 20px;
+      align-items: center;
+      margin-bottom: 36px;
+    }
+
+    .notice-band p {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--ink-muted);
+      line-height: 1.65;
+    }
+
+    .notice-band strong { color: var(--ink); font-weight: 600; }
+
+    .site-footer {
+      border-top: 1px solid var(--line);
+      padding: 26px 0 46px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      font-size: 0.84rem;
+      color: var(--ink-dim);
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      color: var(--ink-muted);
+    }
+
+    .footer-links a:hover { color: var(--ink); }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      z-index: 60;
+      background: #1c1c26;
+      border: 1px solid var(--line-strong);
+      color: var(--ink);
+      padding: 9px 14px;
+      border-radius: 7px;
+      font-size: 0.84rem;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 180ms ease, transform 180ms ease;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 960px) {
+      .hero-head,
+      .mcp-grid,
+      .hybrid-panel {
+        grid-template-columns: 1fr;
+      }
+
+      .nle-upper {
+        grid-template-columns: 1fr;
+      }
+
+      .nle-prompt-rail {
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .rail-heading { grid-column: 1 / -1; }
+
+      .spec-rail {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .spec-cell {
+        border-bottom: 1px solid var(--line);
+      }
+
+      .ledger {
+        grid-template-columns: 1fr;
+      }
+
+      .notice-band {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .nav-links { display: none; }
+      .nle-prompt-rail { grid-template-columns: 1fr; }
+      .brand-tag { display: none; }
+      .mcp-ticker { max-width: 190px; }
+      .layer-bar { grid-template-columns: 48px minmax(0, 1fr); }
+      .layer-owner { grid-column: 2; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="28" height="28" fill="none" aria-hidden="true">
+          <rect x="4" y="4" width="88" height="88" rx="22" fill="#121216" stroke="#2B2B34" stroke-width="2"/>
+          <rect x="18" y="24" width="60" height="14" rx="4" fill="#2A2A34"/>
+          <rect x="18" y="24" width="26" height="14" rx="4" fill="#FF5A36"/>
+          <rect x="48" y="24" width="30" height="14" rx="4" fill="#3B82F6"/>
+          <rect x="18" y="44" width="60" height="12" rx="4" fill="#23232C"/>
+          <rect x="28" y="44" width="36" height="12" rx="4" fill="#10A37F"/>
+          <rect x="18" y="62" width="60" height="10" rx="3" fill="#23232C"/>
+          <rect x="18" y="62" width="46" height="10" rx="3" fill="#7C5CFF"/>
+          <rect x="45" y="16" width="3" height="64" rx="1.5" fill="#FF5A36"/>
+          <path d="M41.5 16H51.5L48.2 22.5H44.8L41.5 16Z" fill="#FF5A36"/>
+        </svg>
+        <span>Editroom for Windows</span>
+        <span class="brand-tag">v0.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#download" data-i18n="nav_download">下载</a>
+        <a href="#mcp" data-i18n="nav_mcp">MCP 接入</a>
+        <a href="#capabilities" data-i18n="nav_caps">核心能力</a>
+        <a href="#hybrid" data-i18n="nav_hybrid">混合工作流</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-toggle" role="group" aria-label="Language switch">
+          <button type="button" class="lang-btn" id="btn-zh" data-lang="zh">中文</button>
+          <button type="button" class="lang-btn" id="btn-en" data-lang="en">EN</button>
+        </div>
+        <a class="btn-ghost-sm" href="https://github.com/yuanqi99/Editroom-windows" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" id="download">
+      <div class="container">
+        <div class="hero-head">
+          <div>
+            <h1 data-i18n="hero_title">让 AI 直接上轨剪辑，<br>把活时间轴留给你微调。</h1>
+          </div>
+          <div>
+            <p class="hero-lead" data-i18n="hero_lead">
+              纯 Rust 原生 Windows 多轨剪辑器（单文件约 8.8 MB，无 Electron）。内置 58 个活体 MCP 工具与 8 色并发 AI 光标，直接连 Codex、Claude Code 与 Antigravity。
+            </p>
+            <div class="hero-cta-row">
+              <a class="btn-primary" href="https://github.com/yuanqi99/Editroom-windows/releases/download/v0.1.0/Editroom-v0.1.0-windows-x64.zip">
+                <span data-i18n="cta_download">下载 Windows 版</span>
+                <span class="meta-pill">v0.1.0 / 3.33 MB</span>
+              </a>
+              <a class="btn-secondary" href="https://github.com/yuanqi99/Editroom-windows/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="cta_releases">查看发布说明</a>
+            </div>
+            <div class="hero-cta-row" style="margin-top: 12px;">
+              <div class="prereq-inline">
+                <span data-i18n="prereq_label">前置依赖</span>
+                <code>winget install Gyan.FFmpeg</code>
+                <button type="button" class="copy-mini" data-copy="winget install Gyan.FFmpeg" data-i18n="copy_btn">复制</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Signature Interactive Live NLE Timeline Workbench -->
+        <div class="nle-stage" aria-label="Interactive Editroom timeline preview">
+          <div class="nle-chrome">
+            <div class="nle-chrome-left">
+              <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="project-tab" id="stage-project-name">demo_launch.room · 1080×1920 · 30fps</div>
+            </div>
+            <div class="mcp-live-pill">
+              <span class="mcp-live-dot" aria-hidden="true"></span>
+              <span>MCP http://127.0.0.1:47920/mcp</span>
+            </div>
+          </div>
+
+          <div class="nle-upper">
+            <div class="nle-prompt-rail" role="tablist" aria-label="Live AI prompt scenarios">
+              <div class="rail-heading">
+                <span data-i18n="stage_rail_title">点选一句指令，观察多色 AI 光标协作</span>
+              </div>
+              <button type="button" class="scenario-btn active" data-scenario="reel">
+                <span class="scenario-title" data-i18n="sc_reel_t">剪成 9:16 竖屏成片</span>
+                <span class="scenario-sub">look_at_media / set_aspect / add_transition</span>
+              </button>
+              <button type="button" class="scenario-btn" data-scenario="voice">
+                <span class="scenario-title" data-i18n="sc_voice_t">去停顿 + 逐词字幕 + 自动闪避</span>
+                <span class="scenario-sub">remove_silences / captions / duck_audio</span>
+              </button>
+              <button type="button" class="scenario-btn" data-scenario="remotion">
+                <span class="scenario-title" data-i18n="sc_remotion_t">V2 叠 Remotion 动效 + 原生标题</span>
+                <span class="scenario-sub">add_clip(V2) / add_title(V3) / fade</span>
+              </button>
+              <button type="button" class="scenario-btn" data-scenario="grade">
+                <span class="scenario-title" data-i18n="sc_grade_t">胶片调色 + 圆角画框 + 合成自检</span>
+                <span class="scenario-sub">set_mask / set_color / get_frame</span>
+              </button>
+            </div>
+
+            <div class="nle-monitor-wrap">
+              <div class="monitor-stage">
+                <div class="monitor-frame portrait" id="monitor-frame">
+                  <div class="monitor-video-card">
+                    <div class="monitor-hud-top">
+                      <span class="monitor-badge" id="monitor-aspect-badge">9:16</span>
+                      <span class="monitor-badge" id="monitor-fx-badge">0.3s Dissolve</span>
+                    </div>
+                    <div class="monitor-title-overlay" id="monitor-title-overlay" data-i18n="monitor_title_reel">原生 V3 标题</div>
+                    <div class="monitor-remotion-pill" id="monitor-remotion-pill">V2 · Remotion.mp4</div>
+                    <div class="monitor-captions" id="monitor-captions">
+                      <span data-i18n="cap_pre">剪完还能随时</span> <span class="word-hi" data-i18n="cap_hi">手工微调</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="monitor-transport">
+                <div class="transport-controls">
+                  <button type="button" class="play-toggle" id="play-toggle" aria-label="Play or pause preview">❚❚</button>
+                  <span id="timecode-readout">00:00:10:12</span>
+                </div>
+                <div class="mcp-ticker" id="mcp-ticker">
+                  <strong>Claude</strong> → <span>add_transition(dissolve, 0.30s)</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="nle-timeline">
+            <div class="ruler-row">
+              <div class="ruler-corner">30 fps</div>
+              <div class="ruler-ticks" aria-hidden="true">
+                <span>00:00</span><span>00:05</span><span>00:10</span><span>00:15</span><span>00:20</span><span>00:25</span><span>00:30</span>
+              </div>
+            </div>
+
+            <div class="tracks-area" id="tracks-area">
+              <div class="playhead" id="playhead" aria-hidden="true"></div>
+
+              <div class="track-row">
+                <div class="track-label"><span>V3</span><span class="track-dot" style="background: var(--accent);"></span></div>
+                <div class="track-lane">
+                  <div class="clip clip-title" id="clip-v3-1" style="left: 10%; width: 28%;">Title · Hook</div>
+                  <div class="clip clip-title" id="clip-v3-2" style="left: 62%; width: 22%;">Captions · Word</div>
+                </div>
+              </div>
+
+              <div class="track-row">
+                <div class="track-label"><span>V2</span><span class="track-dot" style="background: var(--gemini);"></span></div>
+                <div class="track-lane">
+                  <div class="clip clip-motion" id="clip-v2-1" style="left: 24%; width: 24%;">B-Roll · Cutaway</div>
+                  <div class="clip clip-motion" id="clip-v2-2" style="left: 68%; width: 20%; opacity: 0.25;">Remotion · Callout</div>
+                </div>
+              </div>
+
+              <div class="track-row">
+                <div class="track-label"><span>V1</span><span class="track-dot" style="background: var(--sky);"></span></div>
+                <div class="track-lane">
+                  <div class="clip clip-video" id="clip-v1-1" style="left: 2%; width: 30%;">A_Cam_01.mp4</div>
+                  <div class="clip clip-video" id="clip-v1-2" style="left: 33%; width: 31%;">A_Cam_02.mp4</div>
+                  <div class="clip clip-video" id="clip-v1-3" style="left: 65%; width: 31%;">A_Cam_03.mp4</div>
+                </div>
+              </div>
+
+              <div class="track-row">
+                <div class="track-label"><span>A1</span><span class="track-dot" style="background: var(--green);"></span></div>
+                <div class="track-lane">
+                  <div class="clip clip-voice" id="clip-a1-1" style="left: 2%; width: 44%;">Voice_01 · -14 LUFS</div>
+                  <div class="clip clip-voice" id="clip-a1-2" style="left: 48%; width: 48%;">Voice_02 · Clean</div>
+                </div>
+              </div>
+
+              <div class="track-row">
+                <div class="track-label"><span>A2</span><span class="track-dot" style="background: var(--amber);"></span></div>
+                <div class="track-lane">
+                  <div class="clip clip-bgm" id="clip-a2-1" style="left: 2%; width: 94%;">
+                    <span>BGM_Loop.wav</span>
+                    <span class="duck-badge" id="duck-badge">Duck -16 dB</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Concurrent Multi-Color AI Cursors -->
+            <div class="ai-cursors-layer" aria-hidden="true">
+              <div class="ai-cursor cursor-chatgpt" id="cur-chatgpt" style="left: 28%; top: 76px;">
+                <svg width="16" height="18" viewBox="0 0 16 18" fill="none"><path d="M1 1L14 9.5L7.8 10.6L5.2 16.5L1 1Z" fill="#10A37F" stroke="#09090C" stroke-width="1.3"/></svg>
+                <span class="ai-cursor-tag">ChatGPT</span>
+              </div>
+              <div class="ai-cursor cursor-claude" id="cur-claude" style="left: 56%; top: 40px;">
+                <svg width="16" height="18" viewBox="0 0 16 18" fill="none"><path d="M1 1L14 9.5L7.8 10.6L5.2 16.5L1 1Z" fill="#E07352" stroke="#09090C" stroke-width="1.3"/></svg>
+                <span class="ai-cursor-tag">Claude</span>
+              </div>
+              <div class="ai-cursor cursor-gemini" id="cur-gemini" style="left: 72%; top: 112px;">
+                <svg width="16" height="18" viewBox="0 0 16 18" fill="none"><path d="M1 1L14 9.5L7.8 10.6L5.2 16.5L1 1Z" fill="#7C5CFF" stroke="#09090C" stroke-width="1.3"/></svg>
+                <span class="ai-cursor-tag">Gemini</span>
+              </div>
+              <div class="ai-cursor cursor-local" id="cur-local" style="left: 16%; top: 6px;">
+                <svg width="16" height="18" viewBox="0 0 16 18" fill="none"><path d="M1 1L14 9.5L7.8 10.6L5.2 16.5L1 1Z" fill="#F4F4F6" stroke="#09090C" stroke-width="1.3"/></svg>
+                <span class="ai-cursor-tag">Local</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Technical Spec Rail -->
+        <div class="spec-rail">
+          <div class="spec-cell">
+            <div class="spec-val">~8.8 MB</div>
+            <div class="spec-label" data-i18n="spec_bin">单文件原生 .exe，无 Electron</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val">58 Tools</div>
+            <div class="spec-label" data-i18n="spec_mcp">活体 MCP，修改即时落轨</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val">0 unsafe</div>
+            <div class="spec-label" data-i18n="spec_rust">Rust Edition 2024 内存安全</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val">8 Colors</div>
+            <div class="spec-label" data-i18n="spec_cursors">多会话并发分色 AI 光标</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val">-14 LUFS</div>
+            <div class="spec-label" data-i18n="spec_audio">两遍线性 R128 响度导出</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- MCP Connect Section -->
+    <section class="section" id="mcp">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="mcp_heading">两步连上你的 AI Agent</h2>
+          <p data-i18n="mcp_sub">先双击打开 Editroom.exe，再把本地 MCP 地址交给 Codex、Claude Code、Antigravity 或 Cursor。所有改动实时落在你眼前的活窗口里，随时 Ctrl+Z 撤销。</p>
+        </div>
+
+        <div class="mcp-grid">
+          <div>
+            <ol class="mcp-steps">
+              <li class="mcp-step">
+                <span class="step-num">01</span>
+                <div>
+                  <h3 data-i18n="step1_t">打开 Editroom.exe</h3>
+                  <p data-i18n="step1_d">解压即用，内置本地 HTTP MCP 服务默认监听 127.0.0.1:47920/mcp，顶部支持一键切换中英文与 5 套主题。</p>
+                </div>
+              </li>
+              <li class="mcp-step">
+                <span class="step-num">02</span>
+                <div>
+                  <h3 data-i18n="step2_t">填入右侧配置（HTTP 或 Stdio 桥接）</h3>
+                  <p data-i18n="step2_d">Codex 直连 Streamable HTTP；Claude Code、Antigravity 与 Cursor 用 --mcp 桥接自动对接正在运行的桌面窗口。</p>
+                </div>
+              </li>
+              <li class="mcp-step">
+                <span class="step-num">03</span>
+                <div>
+                  <h3 data-i18n="step3_t">直接用自然语言下剪辑指令</h3>
+                  <p data-i18n="step3_d">Agent 先通过网格 Contact Sheet（look_at_media）看镜头，再排轨、配字幕、调色，并用合成 get_frame 自查画面。</p>
+                </div>
+              </li>
+            </ol>
+
+            <div class="cursor-legend">
+              <div class="cursor-legend-title" data-i18n="legend_title">多 Agent 并发协作分色</div>
+              <div class="legend-swatches">
+                <span class="swatch"><i style="background:#10a37f"></i>ChatGPT</span>
+                <span class="swatch"><i style="background:#e07352"></i>Claude</span>
+                <span class="swatch"><i style="background:#7c5cff"></i>Gemini</span>
+                <span class="swatch"><i style="background:#2f9bff"></i>Sky</span>
+                <span class="swatch"><i style="background:#f59e0b"></i>Amber</span>
+                <span class="swatch"><i style="background:#ec4899"></i>Rose</span>
+                <span class="swatch"><i style="background:#06b6d4"></i>Cyan</span>
+                <span class="swatch"><i style="background:#f4f4f6"></i>Local</span>
+              </div>
+              <p class="legend-note" data-i18n="legend_note">
+                HTTP 客户端可带请求头 <code>X-Agent-Name</code> 或参数 <code>?agent=V2-Motion</code> 自定义光标名称。
+              </p>
+            </div>
+          </div>
+
+          <div class="code-console">
+            <div class="code-tabs">
+              <div class="tab-group" role="tablist">
+                <button type="button" class="code-tab active" data-code-tab="codex">Codex (HTTP)</button>
+                <button type="button" class="code-tab" data-code-tab="stdio">Claude / Antigravity / Cursor</button>
+                <button type="button" class="code-tab" data-code-tab="prompt" data-i18n="tab_prompt">一句话自动配置</button>
+              </div>
+              <button type="button" class="copy-code-btn" id="copy-code-btn" data-i18n="copy_btn">复制</button>
+            </div>
+            <pre class="code-body"><code id="code-content"></code></pre>
+            <div class="code-path-bar">
+              <span id="code-path-label">~/.codex/config.toml</span>
+              <span>Streamable HTTP · Port 47920</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Capabilities Ledger -->
+    <section class="section" id="capabilities">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="caps_heading">原生桌面剪辑器的完整手感</h2>
+          <p data-i18n="caps_sub">兼容 macOS 原版 .room 工程文件，围绕真实剪辑交互重建 13 大子系统，AI 干粗活，人手收细节。</p>
+        </div>
+
+        <div class="ledger">
+          <article class="ledger-item">
+            <div class="ledger-index">01 / TIMELINE</div>
+            <h3 data-i18n="cap1_t">多轨时间轴与多标签工程</h3>
+            <ul class="ledger-list">
+              <li data-i18n="cap1_1">无限视频轨（<code>V1, V2…</code>）、音频轨（<code>A1, A2…</code>）与独立逐词高亮字幕轨</li>
+              <li data-i18n="cap1_2">切割刀片吸附线（<code>C</code>）、波纹删除、Sticky 头尾链式修剪与阻挡高亮</li>
+              <li data-i18n="cap1_3">关联 <code>V+A</code> 对称跨轨拖动、片段 4 曲线淡入淡出、音频增益线与彩色标记（<code>M</code>）</li>
+              <li data-i18n="cap1_4">多工程标签页折叠菜单 + 防抖崩溃恢复，兼容 macOS 原版 <code>.room</code></li>
+            </ul>
+          </article>
+
+          <article class="ledger-item">
+            <div class="ledger-index">02 / VIEWER</div>
+            <h3 data-i18n="cap2_t">预览器交互与源素材刮擦</h3>
+            <ul class="ledger-list">
+              <li data-i18n="cap2_1">一键切换画幅（<code>16:9 / 9:16 / 3:4 / 4:3 / 4:5 / 1:1 / 4K</code>）与预览倍率</li>
+              <li data-i18n="cap2_2">画面上直接拖拽缩放标题（4 角白点 + 5px 居中吸附）、视频构图与字幕</li>
+              <li data-i18n="cap2_3">交互式 <code>Mask</code> 蒙版框（4 边缩放点、中心移动圆环、正方吸附）</li>
+              <li data-i18n="cap2_4">素材库悬停刮擦、80ms 音频刮擦回放与修剪实时 <code>Source Preview</code> 药丸</li>
+            </ul>
+          </article>
+
+          <article class="ledger-item">
+            <div class="ledger-index">03 / COLOR &amp; FX</div>
+            <h3 data-i18n="cap3_t">调色、实时示波器与特效</h3>
+            <ul class="ledger-list">
+              <li data-i18n="cap3_1">64-bin 实时亮度直方图，支持 <code>Luma</code> / <code>RGB</code> / <code>Waveform</code> 示波器</li>
+              <li data-i18n="cap3_2">8 组色彩滑杆 + 8 套胶片预设 + 6 种电影滤镜（颗粒、暗角、色差、辉光等）</li>
+              <li data-i18n="cap3_3">可视化变速曲线（SpeedRamp）、Ken Burns 动态推拉、立体投影与智能绿幕抠像</li>
+              <li data-i18n="cap3_4">完整出入转场矩阵：叠化、黑白闪、推拉、擦除、缩放与滑动</li>
+            </ul>
+          </article>
+
+          <article class="ledger-item">
+            <div class="ledger-index">04 / AUDIO &amp; EXPORT</div>
+            <h3 data-i18n="cap4_t">音频处理与多画幅广播级导出</h3>
+            <ul class="ledger-list">
+              <li data-i18n="cap4_1">自动静音切除、背景音乐自动闪避（0.15s 起 / 0.50s 释）与一键均衡电平</li>
+              <li data-i18n="cap4_2">两遍线性 EBU R128 响度归一化（<code>-14 / -16 / -23 LUFS</code>）与转场音频交叉淡化</li>
+              <li data-i18n="cap4_3">NVENC / libx264 MP4、WebM、ProRes、GIF 导出与多画幅批量 Reframe</li>
+              <li data-i18n="cap4_4">导出 <code>FCPXML 1.10</code>，无缝衔接 Final Cut Pro 与 DaVinci Resolve</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Hybrid Workflow Section -->
+    <section class="section" id="hybrid">
+      <div class="container">
+        <div class="hybrid-panel">
+          <div class="hybrid-copy">
+            <h3 data-i18n="hybrid_title">联动 Remotion / HyperFrames 的分层分工</h3>
+            <p data-i18n="hybrid_p1">
+              代码渲染擅长数据图表和精密动效，但整条片子拿代码硬渲，改一个错别字都要重跑几分钟。让代码只负责 2–4 秒的局部动效 B-roll，其余全部交给 Editroom 原生时间轴。
+            </p>
+            <p data-i18n="hybrid_p2">
+              一条自然语言指令就能把 Remotion 产出的素材叠进 V2、保住 A1 口播原声，同时在 V3 保留随时能双击改字的原生标题。
+            </p>
+          </div>
+
+          <div class="layer-stack" aria-label="Recommended NLE track stack">
+            <div class="layer-bar">
+              <span class="layer-code layer-v3">V3</span>
+              <span class="layer-desc" data-i18n="layer_v3">原生大标题、角标、逐词高亮字幕（随时双击改字）</span>
+              <span class="layer-owner">Editroom Native</span>
+            </div>
+            <div class="layer-bar">
+              <span class="layer-code layer-v2">V2</span>
+              <span class="layer-desc" data-i18n="layer_v2">2–4 秒动效图表、标注卡片、代码动画 B-roll</span>
+              <span class="layer-owner">Remotion / HyperFrames</span>
+            </div>
+            <div class="layer-bar">
+              <span class="layer-code layer-v1">V1</span>
+              <span class="layer-desc" data-i18n="layer_v1">实拍口播、录屏主镜头、转场与胶片调色</span>
+              <span class="layer-owner">Editroom Native</span>
+            </div>
+            <div class="layer-bar">
+              <span class="layer-code layer-a1">A1/A2</span>
+              <span class="layer-desc" data-i18n="layer_a1">口播原声去停顿 + BGM 自动闪避 + 两遍 -14 LUFS</span>
+              <span class="layer-owner">Editroom Native</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Honest Community Port & Feedback Notice -->
+    <section class="section" style="padding-bottom: 32px;">
+      <div class="container">
+        <div class="notice-band">
+          <p data-i18n="notice_text">
+            <strong>非官方社区移植 · 持续打磨中：</strong>本项目是 Robbie Tilton 开源 macOS 剪辑器 Editroom（MIT 协议，Wonder Assembly LLC）的独立 Windows 纯 Rust 社区移植版，与原作者无隶属或背书关系。项目目前还有很多瑕疵，欢迎随时提交 GitHub Issues 反馈 Bug 或建议，我有空会仔细查看并逐步修复。
+          </p>
+          <a class="btn-secondary" href="https://github.com/yuanqi99/Editroom-windows/issues" target="_blank" rel="noopener noreferrer" data-i18n="notice_cta">提交 Issue 反馈</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container site-footer">
+    <div>Editroom for Windows · MIT License · Pure Rust + cpui</div>
+    <div class="footer-links">
+      <a href="https://github.com/yuanqi99/Editroom-windows" target="_blank" rel="noopener noreferrer">GitHub Repo</a>
+      <a href="https://github.com/yuanqi99/Editroom-windows/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+      <a href="https://github.com/yuanqi99/Editroom-windows/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      <a href="https://github.com/robbietilton/Editroom" target="_blank" rel="noopener noreferrer" data-i18n="footer_orig">原版 macOS Editroom</a>
+      <a href="https://github.com/yuanqi99/Editroom-windows/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">LICENSE</a>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      const i18n = {
+        zh: {
+          nav_download: "下载",
+          nav_mcp: "MCP 接入",
+          nav_caps: "核心能力",
+          nav_hybrid: "混合工作流",
+          hero_title: "让 AI 直接上轨剪辑，<br>把活时间轴留给你微调。",
+          hero_lead: "纯 Rust 原生 Windows 多轨剪辑器（单文件约 8.8 MB，无 Electron）。内置 58 个活体 MCP 工具与 8 色并发 AI 光标，直接连 Codex、Claude Code 与 Antigravity。",
+          cta_download: "下载 Windows 版",
+          cta_releases: "查看发布说明",
+          prereq_label: "前置依赖",
+          copy_btn: "复制",
+          copied: "已复制到剪贴板",
+          stage_rail_title: "点选一句指令，观察多色 AI 光标协作",
+          sc_reel_t: "剪成 9:16 竖屏成片",
+          sc_voice_t: "去停顿 + 逐词字幕 + 自动闪避",
+          sc_remotion_t: "V2 叠 Remotion 动效 + 原生标题",
+          sc_grade_t: "胶片调色 + 圆角画框 + 合成自检",
+          monitor_title_reel: "原生 V3 标题",
+          cap_pre: "剪完还能随时",
+          cap_hi: "手工微调",
+          spec_bin: "单文件原生 .exe，无 Electron",
+          spec_mcp: "活体 MCP，修改即时落轨",
+          spec_rust: "Rust Edition 2024 内存安全",
+          spec_cursors: "多会话并发分色 AI 光标",
+          spec_audio: "两遍线性 R128 响度导出",
+          mcp_heading: "两步连上你的 AI Agent",
+          mcp_sub: "先双击打开 Editroom.exe，再把本地 MCP 地址交给 Codex、Claude Code、Antigravity 或 Cursor。所有改动实时落在你眼前的活窗口里，随时 Ctrl+Z 撤销。",
+          step1_t: "打开 Editroom.exe",
+          step1_d: "解压即用，内置本地 HTTP MCP 服务默认监听 127.0.0.1:47920/mcp，顶部支持一键切换中英文与 5 套主题。",
+          step2_t: "填入右侧配置（HTTP 或 Stdio 桥接）",
+          step2_d: "Codex 直连 Streamable HTTP；Claude Code、Antigravity 与 Cursor 用 --mcp 桥接自动对接正在运行的桌面窗口。",
+          step3_t: "直接用自然语言下剪辑指令",
+          step3_d: "Agent 先通过网格 Contact Sheet（look_at_media）看镜头，再排轨、配字幕、调色，并用合成 get_frame 自查画面。",
+          legend_title: "多 Agent 并发协作分色",
+          legend_note: "HTTP 客户端可带请求头 <code>X-Agent-Name</code> 或参数 <code>?agent=V2-Motion</code> 自定义光标名称。",
+          tab_prompt: "一句话自动配置",
+          caps_heading: "原生桌面剪辑器的完整手感",
+          caps_sub: "兼容 macOS 原版 .room 工程文件，围绕真实剪辑交互重建 13 大子系统，AI 干粗活，人手收细节。",
+          cap1_t: "多轨时间轴与多标签工程",
+          cap1_1: "无限视频轨（<code>V1, V2…</code>）、音频轨（<code>A1, A2…</code>）与独立逐词高亮字幕轨",
+          cap1_2: "切割刀片吸附线（<code>C</code>）、波纹删除、Sticky 头尾链式修剪与阻挡高亮",
+          cap1_3: "关联 <code>V+A</code> 对称跨轨拖动、片段 4 曲线淡入淡出、音频增益线与彩色标记（<code>M</code>）",
+          cap1_4: "多工程标签页折叠菜单 + 防抖崩溃恢复，兼容 macOS 原版 <code>.room</code>",
+          cap2_t: "预览器交互与源素材刮擦",
+          cap2_1: "一键切换画幅（<code>16:9 / 9:16 / 3:4 / 4:3 / 4:5 / 1:1 / 4K</code>）与预览倍率",
+          cap2_2: "画面上直接拖拽缩放标题（4 角白点 + 5px 居中吸附）、视频构图与字幕",
+          cap2_3: "交互式 <code>Mask</code> 蒙版框（4 边缩放点、中心移动圆环、正方吸附）",
+          cap2_4: "素材库悬停刮擦、80ms 音频刮擦回放与修剪实时 <code>Source Preview</code> 药丸",
+          cap3_t: "调色、实时示波器与特效",
+          cap3_1: "64-bin 实时亮度直方图，支持 <code>Luma</code> / <code>RGB</code> / <code>Waveform</code> 示波器",
+          cap3_2: "8 组色彩滑杆 + 8 套胶片预设 + 6 种电影滤镜（颗粒、暗角、色差、辉光等）",
+          cap3_3: "可视化变速曲线（SpeedRamp）、Ken Burns 动态推拉、立体投影与智能绿幕抠像",
+          cap3_4: "完整出入转场矩阵：叠化、黑白闪、推拉、擦除、缩放与滑动",
+          cap4_t: "音频处理与多画幅广播级导出",
+          cap4_1: "自动静音切除、背景音乐自动闪避（0.15s 起 / 0.50s 释）与一键均衡电平",
+          cap4_2: "两遍线性 EBU R128 响度归一化（<code>-14 / -16 / -23 LUFS</code>）与转场音频交叉淡化",
+          cap4_3: "NVENC / libx264 MP4、WebM、ProRes、GIF 导出与多画幅批量 Reframe",
+          cap4_4: "导出 <code>FCPXML 1.10</code>，无缝衔接 Final Cut Pro 与 DaVinci Resolve",
+          hybrid_title: "联动 Remotion / HyperFrames 的分层分工",
+          hybrid_p1: "代码渲染擅长数据图表和精密动效，但整条片子拿代码硬渲，改一个错别字都要重跑几分钟。让代码只负责 2–4 秒的局部动效 B-roll，其余全部交给 Editroom 原生时间轴。",
+          hybrid_p2: "一条自然语言指令就能把 Remotion 产出的素材叠进 V2、保住 A1 口播原声，同时在 V3 保留随时能双击改字的原生标题。",
+          layer_v3: "原生大标题、角标、逐词高亮字幕（随时双击改字）",
+          layer_v2: "2–4 秒动效图表、标注卡片、代码动画 B-roll",
+          layer_v1: "实拍口播、录屏主镜头、转场与胶片调色",
+          layer_a1: "口播原声去停顿 + BGM 自动闪避 + 两遍 -14 LUFS",
+          notice_text: "<strong>非官方社区移植 · 持续打磨中：</strong>本项目是 Robbie Tilton 开源 macOS 剪辑器 Editroom（MIT 协议，Wonder Assembly LLC）的独立 Windows 纯 Rust 社区移植版，与原作者无隶属或背书关系。项目目前还有很多瑕疵，欢迎随时提交 GitHub Issues 反馈 Bug 或建议，我有空会仔细查看并逐步修复。",
+          notice_cta: "提交 Issue 反馈",
+          footer_orig: "原版 macOS Editroom",
+          prompt_snippet: '注册本地 MCP 服务器 editroom，地址为 http://127.0.0.1:47920/mcp（或 stdio 命令 "D:\\你的路径\\Editroom.exe" --mcp），注册后调用 project_info 验证连通性。'
+        },
+        en: {
+          nav_download: "Download",
+          nav_mcp: "MCP Setup",
+          nav_caps: "Capabilities",
+          nav_hybrid: "Hybrid Stack",
+          hero_title: "Let AI cut directly on the timeline.<br>Keep the live project for yourself.",
+          hero_lead: "Pure-Rust native Windows multi-track video editor (~8.8 MB single .exe, zero Electron). Ships with 58 live MCP tools and 8-color concurrent AI cursors for Codex, Claude Code, and Antigravity.",
+          cta_download: "Download for Windows",
+          cta_releases: "Release Notes",
+          prereq_label: "Requires FFmpeg",
+          copy_btn: "Copy",
+          copied: "Copied to clipboard",
+          stage_rail_title: "Pick a prompt to watch multi-color AI cursors edit",
+          sc_reel_t: "Cut a 9:16 vertical reel",
+          sc_voice_t: "Remove pauses + captions + ducking",
+          sc_remotion_t: "Overlay Remotion V2 + native title",
+          sc_grade_t: "Warm film grade + rounded frame + inspect",
+          monitor_title_reel: "Native V3 Title",
+          cap_pre: "Still editable",
+          cap_hi: "by hand anytime",
+          spec_bin: "Single native .exe, zero Electron",
+          spec_mcp: "Live MCP editing right in GUI",
+          spec_rust: "Rust Edition 2024 memory-safe",
+          spec_cursors: "Concurrent per-session AI cursors",
+          spec_audio: "Two-pass linear EBU R128 export",
+          mcp_heading: "Connect your AI agent in two steps",
+          mcp_sub: "Launch Editroom.exe first, then point Codex, Claude Code, Antigravity, or Cursor at the live local MCP endpoint. Every edit lands on your open timeline with full Ctrl+Z undo.",
+          step1_t: "Launch Editroom.exe",
+          step1_d: "Unzip and double-click. The built-in HTTP MCP server listens on 127.0.0.1:47920/mcp, with one-click EN/CN UI and 5 themes.",
+          step2_t: "Add the config (HTTP or Stdio bridge)",
+          step2_d: "Codex connects directly over Streamable HTTP; Claude Code, Antigravity, and Cursor attach to your running window via --mcp.",
+          step3_t: "Direct edits in plain language",
+          step3_d: "Agents inspect footage via timestamped contact sheets (look_at_media), cut tracks, grade color, and self-check composited frames (get_frame).",
+          legend_title: "Per-session concurrent cursor colors",
+          legend_note: "HTTP clients can pass header <code>X-Agent-Name</code> or query <code>?agent=V2-Motion</code> to label each concurrent cursor.",
+          tab_prompt: "One-line Agent Prompt",
+          caps_heading: "Full native desktop NLE craftsmanship",
+          caps_sub: "Compatible with original macOS .room project files. Rebuilt across 13 subsystems so agents do the heavy lifting and humans keep precision control.",
+          cap1_t: "Multi-Track Timeline & Tabs",
+          cap1_1: "Unlimited video tracks (<code>V1, V2…</code>), audio tracks (<code>A1, A2…</code>), and word-highlighted captions",
+          cap1_2: "Razor snap line (<code>C</code>), ripple delete, sticky chain trim with binary-search clamp & blocker highlight",
+          cap1_3: "Linked <code>V+A</code> drag, 4-curve fades, interactive gain line, color markers (<code>M</code>), and In/Out brackets",
+          cap1_4: "Multi-project tab bar with overflow dropdown + crash recovery, opening original macOS <code>.room</code> files",
+          cap2_t: "Viewer Manipulation & Source Scrub",
+          cap2_1: "One-click aspect ratios (<code>16:9 / 9:16 / 3:4 / 4:3 / 4:5 / 1:1 / 4K</code>) and viewer zoom presets",
+          cap2_2: "Direct canvas drag & corner-handle resize for titles (5px center snap), video transforms, and captions",
+          cap2_3: "Interactive on-canvas <code>Mask</code> handles (4-edge resize, center drag ring, square snap)",
+          cap2_4: "Library hover scrub, 80ms audio scrub playback, and live <code>Source Preview</code> pill while trimming",
+          cap3_t: "Color Grading, Scopes & Effects",
+          cap3_1: "Real-time 64-bin Luma Histogram alongside <code>Luma</code>, <code>RGB</code>, and <code>Waveform</code> scopes",
+          cap3_2: "8 grading sliders, 8 film presets, and 6 cinematic filters (grain, vignette, chromatic, glow, etc.)",
+          cap3_3: "SpeedRamp curve graph, Ken Burns motion, drop shadow, and chroma key",
+          cap3_4: "Full in/out transition matrix: dissolve, dip black/white, push, wipe, zoom, and slide",
+          cap4_t: "Audio Finishing & Broadcast Export",
+          cap4_1: "Automatic silence removal, BGM auto-ducking (0.15s attack / 0.50s release), and one-click leveling",
+          cap4_2: "Two-pass linear EBU R128 loudness normalization (<code>-14 / -16 / -23 LUFS</code>) and audio crossfades",
+          cap4_3: "NVENC / libx264 MP4, WebM, ProRes, GIF export, and batch multi-aspect Reframe",
+          cap4_4: "<code>FCPXML 1.10</code> interchange to continue finishing in Final Cut Pro or DaVinci Resolve",
+          hybrid_title: "Clean layer split with Remotion & HyperFrames",
+          hybrid_p1: "Code video engines excel at animated charts and motion callouts, but re-rendering an entire timeline just to fix one typo wastes minutes. Render 2–4s motion inserts in code and assemble everything live in Editroom.",
+          hybrid_p2: "One prompt places a rendered motion clip onto V2, preserves clean A1 voice audio, and leaves editable native titles on V3.",
+          layer_v3: "Native headlines, lower thirds, and word-level captions (double-click to edit)",
+          layer_v2: "2–4s animated charts, callout cards, and motion-graphics B-roll",
+          layer_v1: "Talking-head footage, screen recordings, transitions, and film grading",
+          layer_a1: "Pause-trimmed voiceover + auto-ducked BGM + two-pass -14 LUFS",
+          notice_text: "<strong>Unofficial Community Port · Work in Progress:</strong> This is an independent pure-Rust Windows port of Robbie Tilton's open-source macOS Editroom (MIT License, Wonder Assembly LLC), with no affiliation or endorsement. It is still rough around the edges — please open a GitHub Issue whenever you hit a bug or have ideas.",
+          notice_cta: "Open an Issue",
+          footer_orig: "Original macOS Editroom",
+          prompt_snippet: 'Register a local MCP server named editroom at http://127.0.0.1:47920/mcp (or stdio "D:\\path\\to\\Editroom.exe" --mcp), then call project_info to verify.'
+        }
+      };
+
+      const codeSnippets = {
+        codex: {
+          path: "~/.codex/config.toml",
+          content: () => `[mcp_servers.editroom]\nurl = "http://127.0.0.1:47920/mcp"`
+        },
+        stdio: {
+          path: "Claude Code / Antigravity / Cursor mcp.json",
+          content: () => `{\n  "mcpServers": {\n    "editroom": {\n      "command": "D:\\\\path\\\\to\\\\Editroom.exe",\n      "args": ["--mcp"]\n    }\n  }\n}`
+        },
+        prompt: {
+          path: "Chat Prompt",
+          content: (lang) => i18n[lang].prompt_snippet
+        }
+      };
+
+      const scenarios = {
+        reel: {
+          project: "launch_reel.room · 1080×1920 · 30fps",
+          portrait: true,
+          framed: false,
+          graded: false,
+          remotion: false,
+          aspectBadge: "9:16",
+          fxBadge: "0.3s Dissolve",
+          titleZh: "原生 V3 标题",
+          titleEn: "Native V3 Title",
+          tickerAgent: "ChatGPT",
+          tickerCall: "look_at_media() → set_aspect(9:16) → add_transition(dissolve, 0.3s)",
+          duckText: "Duck -12 dB",
+          clips: {
+            "clip-v3-1": { left: "10%", width: "28%", opacity: 1 },
+            "clip-v3-2": { left: "60%", width: "26%", opacity: 1 },
+            "clip-v2-1": { left: "24%", width: "24%", opacity: 1 },
+            "clip-v2-2": { left: "68%", width: "20%", opacity: 0.22 },
+            "clip-v1-1": { left: "2%", width: "30%", opacity: 1 },
+            "clip-v1-2": { left: "33%", width: "31%", opacity: 1 },
+            "clip-v1-3": { left: "65%", width: "31%", opacity: 1 },
+            "clip-a1-1": { left: "2%", width: "44%", opacity: 1 },
+            "clip-a1-2": { left: "48%", width: "48%", opacity: 1 }
+          },
+          cursors: {
+            "cur-chatgpt": { left: "34%", top: "78px" },
+            "cur-claude": { left: "64%", top: "78px" },
+            "cur-gemini": { left: "28%", top: "42px" },
+            "cur-local": { left: "16%", top: "8px" }
+          }
+        },
+        voice: {
+          project: "podcast_cut.room · 1920×1080 · 30fps",
+          portrait: false,
+          framed: false,
+          graded: false,
+          remotion: false,
+          aspectBadge: "16:9",
+          fxBadge: "-14 LUFS",
+          titleZh: "逐词高亮字幕轨",
+          titleEn: "Word Captions",
+          tickerAgent: "Claude",
+          tickerCall: "remove_silences(0.35s) → transcribe_captions() → duck_audio(A2, -18dB)",
+          duckText: "Auto-Duck -18 dB",
+          clips: {
+            "clip-v3-1": { left: "4%", width: "84%", opacity: 1 },
+            "clip-v3-2": { left: "89%", width: "8%", opacity: 0.35 },
+            "clip-v2-1": { left: "18%", width: "16%", opacity: 0.45 },
+            "clip-v2-2": { left: "58%", width: "18%", opacity: 0.2 },
+            "clip-v1-1": { left: "2%", width: "26%", opacity: 1 },
+            "clip-v1-2": { left: "29%", width: "28%", opacity: 1 },
+            "clip-v1-3": { left: "58%", width: "30%", opacity: 1 },
+            "clip-a1-1": { left: "2%", width: "41%", opacity: 1 },
+            "clip-a1-2": { left: "44%", width: "44%", opacity: 1 }
+          },
+          cursors: {
+            "cur-chatgpt": { left: "44%", top: "114px" },
+            "cur-claude": { left: "24%", top: "150px" },
+            "cur-gemini": { left: "66%", top: "8px" },
+            "cur-local": { left: "82%", top: "114px" }
+          }
+        },
+        remotion: {
+          project: "hybrid_demo.room · 1920×1080 · 60fps",
+          portrait: false,
+          framed: false,
+          graded: false,
+          remotion: true,
+          aspectBadge: "16:9",
+          fxBadge: "V2 Remotion",
+          titleZh: "可编辑 V3 原生标题",
+          titleEn: "Editable V3 Title",
+          tickerAgent: "Gemini",
+          tickerCall: "add_clip(V2, remotion_chart.mp4, 1.5s) → set_fade(0.25s) → add_title(V3)",
+          duckText: "Duck -14 dB",
+          clips: {
+            "clip-v3-1": { left: "14%", width: "32%", opacity: 1 },
+            "clip-v3-2": { left: "54%", width: "24%", opacity: 1 },
+            "clip-v2-1": { left: "14%", width: "28%", opacity: 1 },
+            "clip-v2-2": { left: "48%", width: "34%", opacity: 1 },
+            "clip-v1-1": { left: "2%", width: "44%", opacity: 1 },
+            "clip-v1-2": { left: "47%", width: "26%", opacity: 1 },
+            "clip-v1-3": { left: "74%", width: "22%", opacity: 1 },
+            "clip-a1-1": { left: "2%", width: "46%", opacity: 1 },
+            "clip-a1-2": { left: "49%", width: "47%", opacity: 1 }
+          },
+          cursors: {
+            "cur-chatgpt": { left: "20%", top: "8px" },
+            "cur-claude": { left: "24%", top: "42px" },
+            "cur-gemini": { left: "58%", top: "42px" },
+            "cur-local": { left: "78%", top: "78px" }
+          }
+        },
+        grade: {
+          project: "warm_film.room · 3840×2160 · 30fps",
+          portrait: false,
+          framed: true,
+          graded: true,
+          remotion: false,
+          aspectBadge: "4K",
+          fxBadge: "Warm Film + Mask",
+          titleZh: "立体画框 + 暖色胶片",
+          titleEn: "Rounded Frame + Warm Film",
+          tickerAgent: "Local",
+          tickerCall: "set_mask(rounded, 0.92) → set_color(warm_film) → get_frame(composited=true)",
+          duckText: "R128 -14 LUFS",
+          clips: {
+            "clip-v3-1": { left: "22%", width: "34%", opacity: 1 },
+            "clip-v3-2": { left: "64%", width: "22%", opacity: 0.7 },
+            "clip-v2-1": { left: "6%", width: "86%", opacity: 1 },
+            "clip-v2-2": { left: "72%", width: "16%", opacity: 0.18 },
+            "clip-v1-1": { left: "2%", width: "94%", opacity: 1 },
+            "clip-v1-2": { left: "96%", width: "0%", opacity: 0 },
+            "clip-v1-3": { left: "96%", width: "0%", opacity: 0 },
+            "clip-a1-1": { left: "2%", width: "52%", opacity: 1 },
+            "clip-a1-2": { left: "55%", width: "41%", opacity: 1 }
+          },
+          cursors: {
+            "cur-chatgpt": { left: "48%", top: "42px" },
+            "cur-claude": { left: "30%", top: "78px" },
+            "cur-gemini": { left: "74%", top: "42px" },
+            "cur-local": { left: "38%", top: "8px" }
+          }
+        }
+      };
+
+      let currentLang = localStorage.getItem("editroom_lang") || ((navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en");
+      let currentCodeTab = "codex";
+      let currentScenario = "reel";
+      let playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      let playheadPct = 34;
+
+      const toastEl = document.getElementById("toast");
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+      }
+
+      async function copyText(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast(i18n[currentLang].copied);
+        } catch (_) {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          showToast(i18n[currentLang].copied);
+        }
+      }
+
+      function renderCodeTab() {
+        const spec = codeSnippets[currentCodeTab];
+        document.getElementById("code-content").textContent = spec.content(currentLang);
+        document.getElementById("code-path-label").textContent = spec.path;
+        document.querySelectorAll(".code-tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.codeTab === currentCodeTab);
+        });
+      }
+
+      function applyScenario(key) {
+        currentScenario = key;
+        const sc = scenarios[key];
+        document.querySelectorAll(".scenario-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.scenario === key);
+        });
+        document.getElementById("stage-project-name").textContent = sc.project;
+        const frame = document.getElementById("monitor-frame");
+        frame.classList.toggle("portrait", sc.portrait);
+        frame.classList.toggle("framed", sc.framed);
+        frame.classList.toggle("graded", sc.graded);
+        frame.classList.toggle("has-remotion", sc.remotion);
+        document.getElementById("monitor-aspect-badge").textContent = sc.aspectBadge;
+        document.getElementById("monitor-fx-badge").textContent = sc.fxBadge;
+        document.getElementById("monitor-title-overlay").textContent = currentLang === "zh" ? sc.titleZh : sc.titleEn;
+        document.getElementById("duck-badge").textContent = sc.duckText;
+        document.getElementById("mcp-ticker").innerHTML = "<strong>" + sc.tickerAgent + "</strong> → <span>" + sc.tickerCall + "</span>";
+
+        Object.entries(sc.clips).forEach(([id, st]) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          el.style.left = st.left;
+          el.style.width = st.width;
+          el.style.opacity = st.opacity;
+        });
+        Object.entries(sc.cursors).forEach(([id, pos]) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          el.style.left = pos.left;
+          el.style.top = pos.top;
+        });
+      }
+
+      function applyLang(lang) {
+        currentLang = lang;
+        localStorage.setItem("editroom_lang", lang);
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.getElementById("btn-zh").classList.toggle("active", lang === "zh");
+        document.getElementById("btn-en").classList.toggle("active", lang === "en");
+        const dict = i18n[lang];
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const k = el.getAttribute("data-i18n");
+          if (dict[k] !== undefined) el.innerHTML = dict[k];
+        });
+        renderCodeTab();
+        applyScenario(currentScenario);
+      }
+
+      document.querySelectorAll(".lang-btn").forEach((btn) => {
+        btn.addEventListener("click", () => applyLang(btn.dataset.lang));
+      });
+
+      document.querySelectorAll(".scenario-btn").forEach((btn) => {
+        btn.addEventListener("click", () => applyScenario(btn.dataset.scenario));
+      });
+
+      document.querySelectorAll(".code-tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentCodeTab = btn.dataset.codeTab;
+          renderCodeTab();
+        });
+      });
+
+      document.querySelectorAll("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", () => copyText(btn.getAttribute("data-copy")));
+      });
+
+      document.getElementById("copy-code-btn").addEventListener("click", () => {
+        copyText(codeSnippets[currentCodeTab].content(currentLang));
+      });
+
+      const playToggle = document.getElementById("play-toggle");
+      const playheadEl = document.getElementById("playhead");
+      const tcEl = document.getElementById("timecode-readout");
+      const tracksArea = document.getElementById("tracks-area");
+
+      function updatePlayheadUI() {
+        const clamped = Math.max(2, Math.min(97, playheadPct));
+        const laneStartPx = 78;
+        playheadEl.style.left = "calc(" + laneStartPx + "px + (100% - " + laneStartPx + "px) * " + (clamped / 100).toFixed(4) + ")";
+        const totalFrames = Math.floor((clamped / 100) * 30 * 30);
+        const secs = Math.floor(totalFrames / 30);
+        const frames = totalFrames % 30;
+        const pad = (n) => String(n).padStart(2, "0");
+        tcEl.textContent = "00:00:" + pad(secs) + ":" + pad(frames);
+      }
+
+      playToggle.addEventListener("click", () => {
+        playing = !playing;
+        playToggle.textContent = playing ? "❚❚" : "▶";
+      });
+
+      tracksArea.addEventListener("click", (ev) => {
+        const rect = tracksArea.getBoundingClientRect();
+        const x = ev.clientX - rect.left - 78;
+        const laneW = Math.max(1, rect.width - 78);
+        if (x >= 0) {
+          playheadPct = (x / laneW) * 100;
+          updatePlayheadUI();
+        }
+      });
+
+      let lastTs = performance.now();
+      function tick(ts) {
+        const dt = (ts - lastTs) / 1000;
+        lastTs = ts;
+        if (playing) {
+          playheadPct += dt * 3.1;
+          if (playheadPct > 97) playheadPct = 2;
+          updatePlayheadUI();
+        }
+        requestAnimationFrame(tick);
+      }
+
+      playToggle.textContent = playing ? "❚❚" : "▶";
+      applyLang(currentLang);
+      updatePlayheadUI();
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
