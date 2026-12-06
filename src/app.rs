@@ -239,6 +239,11 @@ pub struct EditroomApp {
     tc_draft: String,
     /// Clip IDs blocking the current sticky trim drag (highlighted coral-red).
     trim_blockers: Vec<Uuid>,
+    /// Concurrent MCP session registry: `session_id -> (display_brand, palette_slot)` so each
+    /// simultaneous MCP worker (`ChatGPT`, `ChatGPT #2`, `Claude`, `Antigravity`, etc.) gets its
+    /// own distinct colored multiplayer cursor on the timeline.
+    mcp_sessions: HashMap<String, (String, usize)>,
+    mcp_session_seq: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1169,6 +1174,8 @@ impl EditroomApp {
             tc_editing: false,
             tc_draft: String::new(),
             trim_blockers: Vec::new(),
+            mcp_sessions: HashMap::new(),
+            mcp_session_seq: 0,
         }
     }
 
@@ -2021,24 +2028,42 @@ impl App for EditroomApp {
                     finished = !show.is_running();
                 }
                 let mut done_lines = Vec::new();
-                for index in due {
+                for (step_idx, index) in due.into_iter().enumerate() {
                     let edit = self
                         .magic_show
                         .as_ref()
                         .and_then(|show| show.edits.get(index))
                         .cloned();
                     if let Some(edit) = edit {
-                        let (cursor_track, cursor_t) = self.magic_edit_cursor_target(&edit);
-                        let (c_col, t_col) = self.magic_form.backend.cursor_colors();
-                        self.aim_ai_cursor(
-                            self.magic_form.backend.label(),
-                            c_col,
-                            t_col,
-                            cursor_track,
-                            cursor_t,
-                            0.55,
-                            2200,
-                        );
+                        if self.settings.show_magic_at_work {
+                            let (cursor_track, cursor_t) = self.magic_edit_cursor_target(&edit);
+                            // Swarm multi-cursor演出 (`MagicShow.swift`): fan edits across up to 4
+                            // distinct colored cursors gliding simultaneously on different tracks.
+                            let swarm_slot = index % 4;
+                            let base_lbl = self.magic_form.backend.label();
+                            let (c_col, t_col) = if swarm_slot == 0 {
+                                self.magic_form.backend.cursor_colors()
+                            } else {
+                                Self::multi_cursor_palette(swarm_slot)
+                            };
+                            let key = format!("magic-swarm-{swarm_slot}");
+                            let badge = if swarm_slot == 0 {
+                                base_lbl.to_owned()
+                            } else {
+                                format!("{base_lbl} #{}", swarm_slot + 1)
+                            };
+                            let row_frac = 0.34 + ((step_idx + swarm_slot) % 3) as f32 * 0.22;
+                            self.aim_ai_cursor_ex(
+                                &key,
+                                &badge,
+                                c_col,
+                                t_col,
+                                cursor_track,
+                                cursor_t,
+                                row_frac,
+                                3600,
+                            );
+                        }
                         let step = crate::magic::apply::apply_direct(&mut self.project, &[edit]);
                         done_lines.extend(step.done);
                     }
@@ -3899,6 +3924,114 @@ impl EditroomApp {
         }
     }
 
+    /// Curated 8-color multiplayer AI cursor palette matching `robbietilton.com/editroom`
+    /// (Emerald, Terracotta, Royal Violet, Sky Blue, Amber, Rose, Cyan, Crisp Local White).
+    fn multi_cursor_palette(slot: usize) -> (cpui::Color, cpui::Color) {
+        match slot % 8 {
+            0 => (cpui::Color::hex(0x10A37F), cpui::Color::hex(0xFFFFFF)), // Emerald (ChatGPT)
+            1 => (cpui::Color::hex(0xE07352), cpui::Color::hex(0xFFFFFF)), // Terracotta (Claude)
+            2 => (cpui::Color::hex(0x7C5CFF), cpui::Color::hex(0xFFFFFF)), // Royal Violet
+            3 => (cpui::Color::hex(0x2F9BFF), cpui::Color::hex(0xFFFFFF)), // Sky Blue
+            4 => (cpui::Color::hex(0xF59E0B), cpui::Color::hex(0x18181B)), // Amber Gold
+            5 => (cpui::Color::hex(0xEC4899), cpui::Color::hex(0xFFFFFF)), // Rose Pink
+            6 => (cpui::Color::hex(0x06B6D4), cpui::Color::hex(0xFFFFFF)), // Cyan Teal
+            _ => (cpui::Color::hex(0xF4F4F6), cpui::Color::hex(0x18181B)), // Crisp Local White
+        }
+    }
+
+    /// Resolves `(cursor_key, display_name, fill_color, text_color)` for a specific MCP session.
+    /// Every distinct `Mcp-Session-Id` (or `?agent=Name` / `X-Agent-Name`) gets its own persistent
+    /// color slot so 5+ concurrent agents appear as 5 distinct colored cursors on the timeline.
+    fn mcp_cursor_for_session(
+        &mut self,
+        session_id: Option<&str>,
+        agent_name: Option<&str>,
+        client_info: Option<&str>,
+    ) -> (String, String, cpui::Color, cpui::Color) {
+        let base_brand = |raw: &str| -> String {
+            let low = raw.to_ascii_lowercase();
+            if low.contains("codex") || low.contains("openai") || low.contains("chatgpt") {
+                "ChatGPT".to_owned()
+            } else if low.contains("claude") || low.contains("anthropic") {
+                "Claude".to_owned()
+            } else if low.contains("antigravity") || low.contains("gemini") || low.contains("agy") {
+                "Gemini".to_owned()
+            } else if low.contains("cursor") {
+                "Cursor".to_owned()
+            } else {
+                raw.chars().take(16).collect()
+            }
+        };
+        let preferred_slot = |brand: &str| -> usize {
+            match brand {
+                "ChatGPT" => 0,
+                "Claude" => 1,
+                "Gemini" => 2,
+                "Cursor" => 3,
+                "Local" => 7,
+                _ => 0,
+            }
+        };
+
+        let key = if let Some(sid) = session_id.filter(|s| !s.is_empty() && *s != "editroom-live") {
+            sid.to_owned()
+        } else if let Some(an) = agent_name.filter(|s| !s.is_empty()) {
+            format!("agent:{an}")
+        } else {
+            let (brand, c, t) = self.mcp_cursor_identity();
+            return (brand.clone(), brand, c, t);
+        };
+
+        if let Some((saved_name, slot)) = self.mcp_sessions.get_mut(&key) {
+            if let Some(an) = agent_name.filter(|s| !s.is_empty()) {
+                *saved_name = an.to_owned();
+            } else if let Some(ci) = client_info.filter(|s| !s.is_empty()) {
+                let b = base_brand(ci);
+                if saved_name == "MCP" || saved_name == "Agent" {
+                    *saved_name = b;
+                }
+            }
+            let (c, t) = Self::multi_cursor_palette(*slot);
+            return (key, saved_name.clone(), c, t);
+        }
+
+        let raw_brand = agent_name
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| client_info.filter(|s| !s.is_empty()).map(base_brand))
+            .or_else(|| self.mcp_client_name.as_deref().map(base_brand))
+            .unwrap_or_else(|| self.mcp_cursor_identity().0);
+
+        let used_slots: Vec<usize> = self.mcp_sessions.values().map(|(_, s)| *s).collect();
+        let pref = preferred_slot(&raw_brand);
+        let slot = if !used_slots.contains(&pref) {
+            pref
+        } else {
+            (0..8)
+                .map(|off| (pref + off) % 8)
+                .find(|s| !used_slots.contains(s))
+                .unwrap_or_else(|| {
+                    let s = self.mcp_session_seq % 8;
+                    self.mcp_session_seq = self.mcp_session_seq.wrapping_add(1);
+                    s
+                })
+        };
+
+        let same_brand_count = self
+            .mcp_sessions
+            .values()
+            .filter(|(name, _)| name == &raw_brand || name.starts_with(&format!("{raw_brand} #")))
+            .count();
+        let display = if agent_name.is_some() || same_brand_count == 0 {
+            raw_brand
+        } else {
+            format!("{raw_brand} #{}", same_brand_count + 1)
+        };
+        self.mcp_sessions.insert(key.clone(), (display.clone(), slot));
+        let (c, t) = Self::multi_cursor_palette(slot);
+        (key, display, c, t)
+    }
+
     /// Resolves the live AI cursor identity `(key, fill_color, text_color)` for incoming MCP calls
     /// from the MCP `initialize` handshake's `clientInfo.name` (e.g. Codex -> emerald `ChatGPT`).
     fn mcp_cursor_identity(&self) -> (String, cpui::Color, cpui::Color) {
@@ -4035,16 +4168,28 @@ impl EditroomApp {
         session.clock.seek(self.clock.time());
         let before_t = session.clock.time();
 
-        let mut last_tool_call: Option<(String, serde_json::Value)> = None;
-        let mut just_initialized = false;
+        struct CursorEvent {
+            key: String,
+            badge: String,
+            color: cpui::Color,
+            text_color: cpui::Color,
+            track: String,
+            time: f32,
+            row_frac: f32,
+            ttl_ms: u64,
+        }
+        let mut cursor_events: Vec<CursorEvent> = Vec::new();
 
-        for req in pending {
+        for (req_idx, req) in pending.into_iter().enumerate() {
             let trimmed = req.body.trim();
             let mut heavy_tool: Option<String> = None;
+            let mut req_tool: Option<(String, serde_json::Value)> = None;
+            let mut req_initialized = false;
+            let mut req_client_info: Option<String> = None;
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 let method = v.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
                 if method == "initialize" {
-                    just_initialized = true;
+                    req_initialized = true;
                     if let Some(cname) = v
                         .get("params")
                         .and_then(|p| p.get("clientInfo"))
@@ -4052,6 +4197,7 @@ impl EditroomApp {
                         .and_then(serde_json::Value::as_str)
                     {
                         self.mcp_client_name = Some(cname.to_owned());
+                        req_client_info = Some(cname.to_owned());
                     }
                 }
                 if method == "tools/call"
@@ -4065,7 +4211,7 @@ impl EditroomApp {
                         .and_then(|p| p.get("arguments"))
                         .cloned()
                         .unwrap_or(serde_json::Value::Null);
-                    last_tool_call = Some((tname.to_owned(), args));
+                    req_tool = Some((tname.to_owned(), args));
                     if Self::is_heavy_mcp_tool(tname) {
                         heavy_tool = Some(tname.to_owned());
                     }
@@ -4079,11 +4225,129 @@ impl EditroomApp {
                 self.mcp_last_method = label.to_owned();
                 self.mcp_call_count = self.mcp_call_count.saturating_add(1);
             }
+            let (cur_key, cur_brand, cur_col, cur_text_col) = self.mcp_cursor_for_session(
+                req.session_id.as_deref(),
+                req.agent_name.as_deref(),
+                req_client_info.as_deref(),
+            );
+            let badge_label = match &req_tool {
+                Some((tname, _)) => {
+                    format!("{cur_brand} · {}", Self::mcp_tool_action_label(tname, self.lang))
+                }
+                None if req_initialized => {
+                    format!("{cur_brand} · {}", self.lang.t("已连接", "Connected"))
+                }
+                None => cur_brand.clone(),
+            };
+            let track_label = |proj: &crate::model::Project, tid: Uuid| -> String {
+                if let Some(i) = proj.video_tracks.iter().position(|t| t.id == tid) {
+                    format!("V{}", i + 1)
+                } else if let Some(i) = proj.audio_tracks.iter().position(|t| t.id == tid) {
+                    format!("A{}", i + 1)
+                } else {
+                    "V1".to_owned()
+                }
+            };
+            let resolve_target = |before_clips: &[crate::model::Clip],
+                                  proj: &crate::model::Project,
+                                  tool: Option<&(String, serde_json::Value)>,
+                                  playhead: f64|
+             -> (String, f32) {
+                if let Some(touched) = proj.clips.iter().find(|after| {
+                    before_clips
+                        .iter()
+                        .find(|b| b.id == after.id)
+                        .is_none_or(|before| before != *after)
+                }) {
+                    return (
+                        track_label(proj, touched.track_id),
+                        (touched.start + touched.duration * 0.35) as f32,
+                    );
+                }
+                if let Some((_, args)) = tool {
+                    let arg_clip_id = args
+                        .get("clip_id")
+                        .or_else(|| args.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            args.get("clip_ids")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(serde_json::Value::as_str)
+                        });
+                    if let Some(id_str) = arg_clip_id
+                        && let Some(clip) = proj
+                            .clips
+                            .iter()
+                            .find(|c| c.id.to_string().eq_ignore_ascii_case(id_str))
+                    {
+                        return (
+                            track_label(proj, clip.track_id),
+                            (clip.start + clip.duration * 0.4) as f32,
+                        );
+                    }
+                    if let Some(t) = args
+                        .get("time")
+                        .or_else(|| args.get("at"))
+                        .or_else(|| args.get("start"))
+                        .and_then(serde_json::Value::as_f64)
+                    {
+                        let tr = args
+                            .get("track")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| "V1".to_owned());
+                        return (tr, t as f32);
+                    }
+                }
+                if let Some(clip) = proj
+                    .clips
+                    .iter()
+                    .find(|c| playhead >= c.start && playhead <= c.end())
+                    .or_else(|| proj.clips.first())
+                {
+                    (
+                        track_label(proj, clip.track_id),
+                        (clip.start + clip.duration * 0.45) as f32,
+                    )
+                } else {
+                    ("V1".to_owned(), playhead.max(0.5) as f32)
+                }
+            };
             // Fire-and-forget UI notifications (such as `initialize` already answered statelessly on the HTTP thread).
             let Some(reply_tx) = req.reply else {
+                if req_initialized {
+                    let (tr, tm) = resolve_target(&session.project.clips, &session.project, None, session.clock.time());
+                    cursor_events.push(CursorEvent {
+                        key: cur_key,
+                        badge: badge_label,
+                        color: cur_col,
+                        text_color: cur_text_col,
+                        track: tr,
+                        time: tm + (req_idx as f32 * 0.35),
+                        row_frac: 0.38 + (req_idx % 3) as f32 * 0.18,
+                        ttl_ms: 8000,
+                    });
+                }
                 continue;
             };
             if let Some(tname) = heavy_tool {
+                let (tr, tm) = resolve_target(
+                    &session.project.clips,
+                    &session.project,
+                    req_tool.as_ref(),
+                    session.clock.time(),
+                );
+                cursor_events.push(CursorEvent {
+                    key: cur_key,
+                    badge: badge_label,
+                    color: cur_col,
+                    text_color: cur_text_col,
+                    track: tr,
+                    time: tm,
+                    row_frac: 0.42 + (req_idx % 3) as f32 * 0.16,
+                    ttl_ms: 14_000,
+                });
                 let mut bg_session = crate::mcp::tools::EditorSession {
                     project: session.project.clone(),
                     history: History::new(),
@@ -4143,6 +4407,7 @@ impl EditroomApp {
                 });
                 continue;
             }
+            let step_before_clips = session.project.clips.clone();
             let reply = if trimmed.starts_with('[') {
                 // JSON-RPC 2.0 batch request array support.
                 match serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
@@ -4167,6 +4432,24 @@ impl EditroomApp {
                 Self::safe_mcp_dispatch(&mut session, trimmed)
             };
             let _ = reply_tx.send(reply);
+            if req_tool.is_some() || session.project.clips != step_before_clips {
+                let (tr, tm) = resolve_target(
+                    &step_before_clips,
+                    &session.project,
+                    req_tool.as_ref(),
+                    session.clock.time(),
+                );
+                cursor_events.push(CursorEvent {
+                    key: cur_key,
+                    badge: badge_label,
+                    color: cur_col,
+                    text_color: cur_text_col,
+                    track: tr,
+                    time: tm,
+                    row_frac: 0.38 + (req_idx % 3) as f32 * 0.18,
+                    ttl_ms: 12_000,
+                });
+            }
         }
 
         let moved_playhead = (session.clock.time() - before_t).abs() > 1e-4;
@@ -4181,111 +4464,22 @@ impl EditroomApp {
         }
 
         let mut cursor_moved = false;
-        let (brand, c_col, t_col) = self.mcp_cursor_identity();
-        if changed || moved_playhead || last_tool_call.is_some() || just_initialized {
-            let badge_label = match &last_tool_call {
-                Some((tname, _)) => format!("{brand} · {}", Self::mcp_tool_action_label(tname, self.lang)),
-                None if just_initialized => format!("{brand} · {}", self.lang.t("已连接", "Connected")),
-                None => brand.clone(),
-            };
-            // Resolve target clip/track/time in priority order:
-            // 1) Newly added or modified clip, 2) explicit clip_id arg, 3) explicit time/at/start arg,
-            // 4) clip under playhead or first timeline clip (for read-only inspect tools).
-            let mut target: Option<(String, f32)> = None;
-            if let Some(touched) = self.project.clips.iter().find(|after| {
-                before_project
-                    .clip(after.id)
-                    .is_none_or(|before| before != *after)
-            }) {
-                target = Some((
-                    self.track_name(touched.track_id),
-                    (touched.start + touched.duration * 0.35) as f32,
-                ));
-            }
-            if target.is_none()
-                && let Some((_, args)) = &last_tool_call
-            {
-                let arg_clip_id = args
-                    .get("clip_id")
-                    .or_else(|| args.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| {
-                        args.get("clip_ids")
-                            .and_then(serde_json::Value::as_array)
-                            .and_then(|arr| arr.first())
-                            .and_then(serde_json::Value::as_str)
-                    });
-                if let Some(id_str) = arg_clip_id
-                    && let Some(clip) = self
-                        .project
-                        .clips
-                        .iter()
-                        .find(|c| c.id.to_string().eq_ignore_ascii_case(id_str))
+        if self.settings.show_magic_at_work {
+            for ev in cursor_events {
+                self.aim_ai_cursor_ex(
+                    &ev.key,
+                    &ev.badge,
+                    ev.color,
+                    ev.text_color,
+                    ev.track,
+                    ev.time,
+                    ev.row_frac,
+                    ev.ttl_ms,
+                );
+                if ev.time < self.scroll_offset
+                    || ev.time > self.scroll_offset + self.seconds_visible * 0.92
                 {
-                    target = Some((
-                        self.track_name(clip.track_id),
-                        (clip.start + clip.duration * 0.4) as f32,
-                    ));
-                }
-                if target.is_none() {
-                    let arg_t = args
-                        .get("time")
-                        .or_else(|| args.get("at"))
-                        .or_else(|| args.get("start"))
-                        .and_then(serde_json::Value::as_f64);
-                    if let Some(t) = arg_t {
-                        let track = self
-                            .project
-                            .video_tracks
-                            .first()
-                            .map(|tr| self.track_name(tr.id))
-                            .unwrap_or_else(|| "V1".to_owned());
-                        target = Some((track, t as f32));
-                    }
-                }
-            }
-            if target.is_none() {
-                if moved_playhead {
-                    let track = self
-                        .project
-                        .video_tracks
-                        .first()
-                        .map(|tr| self.track_name(tr.id))
-                        .unwrap_or_else(|| "V1".to_owned());
-                    target = Some((track, new_time as f32));
-                } else if let Some(clip) = self
-                    .project
-                    .clips
-                    .iter()
-                    .find(|c| new_time >= c.start && new_time <= c.end())
-                    .or_else(|| self.project.clips.first())
-                {
-                    target = Some((
-                        self.track_name(clip.track_id),
-                        (clip.start + clip.duration * 0.45) as f32,
-                    ));
-                } else {
-                    let track = self
-                        .project
-                        .video_tracks
-                        .first()
-                        .map(|tr| self.track_name(tr.id))
-                        .unwrap_or_else(|| "V1".to_owned());
-                    target = Some((track, new_time.max(0.5) as f32));
-                }
-            }
-            if let Some((track, t)) = target {
-                // Keep cursor visible for 12s between Codex tool-calling turns so the user
-                // continuously watches Codex glide across the timeline while editing.
-                let ttl_ms = if just_initialized && last_tool_call.is_none() {
-                    6000
-                } else {
-                    12_000
-                };
-                self.aim_ai_cursor_ex(&brand, &badge_label, c_col, t_col, track, t, 0.55, ttl_ms);
-                // Keep the edited clip visible in the timeline viewport when Codex jumps around.
-                if t < self.scroll_offset || t > self.scroll_offset + self.seconds_visible * 0.92 {
-                    self.scroll_offset = (t - self.seconds_visible * 0.25).max(0.0);
+                    self.scroll_offset = (ev.time - self.seconds_visible * 0.25).max(0.0);
                 }
                 cursor_moved = true;
             }
@@ -6331,23 +6525,39 @@ impl EditroomApp {
                         self.preview_from = None;
                         self.frame_revision = self.frame_revision.wrapping_add(1);
                         self.media_revision = self.media_revision.wrapping_add(1);
-                        let (c_col, t_col) = self.magic_form.backend.cursor_colors();
-                        let v_track = self
-                            .project
-                            .video_tracks
-                            .first()
-                            .map(|t| self.track_name(t.id))
-                            .unwrap_or_else(|| "V1".to_owned());
-                        let mid_t = (info.total_duration * 0.45).max(0.5) as f32;
-                        self.aim_ai_cursor(
-                            self.magic_form.backend.label(),
-                            c_col,
-                            t_col,
-                            v_track,
-                            mid_t,
-                            0.55,
-                            2400,
-                        );
+                        if self.settings.show_magic_at_work {
+                            let swarm_targets: Vec<(String, f32)> = self
+                                .project
+                                .clips
+                                .iter()
+                                .take(4)
+                                .map(|c| (self.track_name(c.track_id), (c.start + c.duration * 0.5) as f32))
+                                .collect();
+                            let base_lbl = self.magic_form.backend.label();
+                            for (slot, (tr, at_t)) in swarm_targets.into_iter().enumerate() {
+                                let (c_col, t_col) = if slot == 0 {
+                                    self.magic_form.backend.cursor_colors()
+                                } else {
+                                    Self::multi_cursor_palette(slot)
+                                };
+                                let key = format!("magic-auto-{slot}");
+                                let badge = if slot == 0 {
+                                    base_lbl.to_owned()
+                                } else {
+                                    format!("{base_lbl} #{}", slot + 1)
+                                };
+                                self.aim_ai_cursor_ex(
+                                    &key,
+                                    &badge,
+                                    c_col,
+                                    t_col,
+                                    tr,
+                                    at_t,
+                                    0.38 + (slot % 3) as f32 * 0.18,
+                                    4500,
+                                );
+                            }
+                        }
                         let msg = if self.lang.is_zh() {
                             format!(
                                 "自动成片完成：{} 个画面镜头 · {:.1}s（Ctrl+Z 可撤销）",

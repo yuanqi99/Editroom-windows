@@ -1318,7 +1318,8 @@ fn draw_ai_cursors(
         }
 
         // Use cached 2x-supersampled anti-aliased angled pointer arrow bitmap (zero per-frame SDF work).
-        let fill_col = if cur.label.eq_ignore_ascii_case("local") {
+        let is_light_pill = (0.2126 * cur.color.r + 0.7152 * cur.color.g + 0.0722 * cur.color.b) > 0.78;
+        let fill_col = if cur.label.eq_ignore_ascii_case("local") || is_light_pill {
             Color::hex(0x1E1E22)
         } else {
             cur.color

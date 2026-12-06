@@ -13,10 +13,15 @@ use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_PORT: u16 = 47920;
 const MAX_CONCURRENT_CONNS: usize = 64;
+static NEXT_SESSION_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// One incoming HTTP MCP JSON-RPC request awaiting execution on the live GUI project.
 pub struct LiveMcpRequest {
     pub body: String,
+    /// Per-client `Mcp-Session-Id` so concurrent agents each receive their own colored AI cursor.
+    pub session_id: Option<String>,
+    /// Optional explicit cursor name from `X-Agent-Name` header or `?agent=...` query parameter.
+    pub agent_name: Option<String>,
     /// `None` for fire-and-forget UI notifications (e.g. `initialize` already answered on HTTP thread).
     pub reply: Option<SyncSender<Option<String>>>,
 }
@@ -77,6 +82,7 @@ impl LiveMcpServer {
                         "Service Unavailable",
                         "application/json",
                         r#"{"error":"too many concurrent MCP connections"}"#,
+                        None,
                         None,
                     );
                     continue;
@@ -197,12 +203,27 @@ fn handle_connection(
             "application/json",
             r#"{"error":"bad request"}"#,
             None,
+            None,
         );
         return;
     }
     let method = parts[0];
     let raw_path = parts[1];
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_path, None),
+    };
+    let mut agent_name: Option<String> = query.and_then(|q| {
+        q.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k.eq_ignore_ascii_case("agent") || k.eq_ignore_ascii_case("cursor") {
+                let decoded = v.replace("%20", " ").replace('+', " ");
+                (!decoded.trim().is_empty()).then_some(decoded.trim().to_owned())
+            } else {
+                None
+            }
+        })
+    });
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -211,6 +232,7 @@ fn handle_connection(
     let mut origin_ok = true;
     let mut origin_header: Option<String> = None;
     let mut accept_sse = false;
+    let mut session_id: Option<String> = None;
 
     loop {
         let mut line = String::new();
@@ -237,6 +259,10 @@ fn handle_connection(
                 origin_header = Some(val.to_owned());
             } else if key == "accept" && val.to_ascii_lowercase().contains("text/event-stream") {
                 accept_sse = true;
+            } else if key == "mcp-session-id" && !val.is_empty() {
+                session_id = Some(val.to_owned());
+            } else if (key == "x-agent-name" || key == "x-editroom-agent") && !val.is_empty() {
+                agent_name = Some(val.to_owned());
             }
         }
     }
@@ -255,6 +281,7 @@ fn handle_connection(
             "application/json",
             r#"{"error":"forbidden origin"}"#,
             None,
+            None,
         );
         return;
     }
@@ -269,12 +296,13 @@ fn handle_connection(
             "application/json",
             r#"{"error":"not found"}"#,
             cors,
+            session_id.as_deref(),
         );
         return;
     }
 
     if method == "OPTIONS" {
-        write_http(&mut stream, 204, "No Content", "application/json", "", cors);
+        write_http(&mut stream, 204, "No Content", "application/json", "", cors, session_id.as_deref());
         return;
     }
     if method == "GET" {
@@ -288,6 +316,7 @@ fn handle_connection(
                 "application/json",
                 r#"{"error":"SSE stream not offered on GET; use POST /mcp"}"#,
                 cors,
+                session_id.as_deref(),
             );
             return;
         }
@@ -298,11 +327,12 @@ fn handle_connection(
             "application/json",
             r#"{"name":"editroom","transport":"streamable-http","status":"ok"}"#,
             cors,
+            session_id.as_deref(),
         );
         return;
     }
     if method == "DELETE" {
-        write_http(&mut stream, 204, "No Content", "application/json", "", cors);
+        write_http(&mut stream, 204, "No Content", "application/json", "", cors, session_id.as_deref());
         return;
     }
     if method != "POST" {
@@ -313,6 +343,7 @@ fn handle_connection(
             "application/json",
             r#"{"error":"method not allowed"}"#,
             cors,
+            session_id.as_deref(),
         );
         return;
     }
@@ -328,6 +359,7 @@ fn handle_connection(
                     "application/json",
                     r#"{"error":"invalid chunked body"}"#,
                     cors,
+                    session_id.as_deref(),
                 );
                 return;
             }
@@ -342,6 +374,7 @@ fn handle_connection(
                 "application/json",
                 r#"{"error":"truncated body"}"#,
                 cors,
+                session_id.as_deref(),
             );
             return;
         }
@@ -354,8 +387,19 @@ fn handle_connection(
     // Fast-path stateless MCP handshake/metadata & notifications directly on the HTTP thread
     // (<0.1ms, never blocks on or stalls the GUI event loop even during resize/dialogs/playback).
     if let Some((instant_reply, notify_ui)) = try_stateless_mcp(&body) {
+        // Assign a fresh unique `Mcp-Session-Id` on every `initialize` handshake so concurrent
+        // clients (e.g. 5 parallel Codex / Claude / Antigravity workers) each get a distinct cursor.
+        if notify_ui && session_id.is_none() {
+            let seq = NEXT_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+            session_id = Some(format!("editroom-s{seq}"));
+        }
         if notify_ui {
-            let _ = tx.send(LiveMcpRequest { body, reply: None });
+            let _ = tx.send(LiveMcpRequest {
+                body,
+                session_id: session_id.clone(),
+                agent_name,
+                reply: None,
+            });
             if let Ok(guard) = waker.lock()
                 && let Some(w) = guard.as_ref()
             {
@@ -371,10 +415,11 @@ fn handle_connection(
                     "application/json; charset=utf-8",
                     &json_reply,
                     cors,
+                    session_id.as_deref(),
                 );
             }
             None => {
-                write_http(&mut stream, 202, "Accepted", "", "", cors);
+                write_http(&mut stream, 202, "Accepted", "", "", cors, session_id.as_deref());
             }
         }
         return;
@@ -384,6 +429,8 @@ fn handle_connection(
     if tx
         .send(LiveMcpRequest {
             body,
+            session_id: session_id.clone(),
+            agent_name,
             reply: Some(reply_tx),
         })
         .is_err()
@@ -395,6 +442,7 @@ fn handle_connection(
             "application/json",
             r#"{"error":"editor closed"}"#,
             cors,
+            session_id.as_deref(),
         );
         return;
     }
@@ -414,11 +462,12 @@ fn handle_connection(
                 "application/json; charset=utf-8",
                 &json_reply,
                 cors,
+                session_id.as_deref(),
             );
         }
         Ok(None) => {
             // Notification: 202 Accepted with empty body (no Content-Type) per MCP Streamable HTTP spec.
-            write_http(&mut stream, 202, "Accepted", "", "", cors);
+            write_http(&mut stream, 202, "Accepted", "", "", cors, session_id.as_deref());
         }
         Err(_) => {
             write_http(
@@ -428,6 +477,7 @@ fn handle_connection(
                 "application/json",
                 r#"{"error":"timeout waiting for editor UI thread"}"#,
                 cors,
+                session_id.as_deref(),
             );
         }
     }
@@ -484,8 +534,10 @@ fn write_http(
     content_type: &str,
     body: &str,
     origin: Option<&str>,
+    session_id: Option<&str>,
 ) {
     let allow_origin = origin.unwrap_or("*");
+    let sid = session_id.unwrap_or("editroom-live");
     let allow_hdr = if code == 405 {
         "Allow: POST, DELETE, OPTIONS\r\n"
     } else {
@@ -506,10 +558,10 @@ fn write_http(
 {ct_hdr}\
 Content-Length: {}\r\n\
 {allow_hdr}\
-Mcp-Session-Id: editroom-live\r\n\
+Mcp-Session-Id: {sid}\r\n\
 Access-Control-Allow-Origin: {allow_origin}\r\n\
 Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n\
+Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Agent-Name, X-Editroom-Agent\r\n\
 Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
 Connection: close\r\n\r\n",
         body.len()
@@ -523,6 +575,8 @@ Connection: close\r\n\r\n",
 
 /// Forwards a single JSON-RPC line to a running GUI Editroom HTTP server on `127.0.0.1:47920`
 /// (`MCPBridge` stdio-to-HTTP bridge, `MG-048`). Returns `None` if no live GUI server responds.
+/// Stamps a per-process `Mcp-Session-Id: stdio-<PID>` so multiple concurrent `--mcp` bridge
+/// processes automatically appear as distinct colored AI cursors on the timeline.
 pub fn forward_to_live_gui(line: &str) -> Option<Option<String>> {
     let mut stream = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
@@ -530,11 +584,13 @@ pub fn forward_to_live_gui(line: &str) -> Option<Option<String>> {
     )
     .ok()?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let pid = std::process::id();
     let req = format!(
         "POST /mcp HTTP/1.1\r\n\
 Host: 127.0.0.1:{DEFAULT_PORT}\r\n\
 Content-Type: application/json\r\n\
 Accept: application/json, text/event-stream\r\n\
+Mcp-Session-Id: stdio-{pid}\r\n\
 Content-Length: {}\r\n\
 Connection: close\r\n\r\n{line}",
         line.len()
